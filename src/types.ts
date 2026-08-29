@@ -1,7 +1,39 @@
 import type { ComponentType } from 'preact'
 import type { Context, Hono, MiddlewareHandler } from 'hono'
 
+// ─── JSON values ─────────────────────────────────────────────
+
+/**
+ * JSON-serializable value. The engine's data contracts (SSR __DATA__, global
+ * config, env, page data) are serialized with JSON.stringify, so the value
+ * types below state exactly what can survive that boundary. Object recursion
+ * goes through the JsonObject interface — alias indirection keeps TS from
+ * blowing up on Partial/ComponentType instantiation depth.
+ */
+export interface JsonObject {
+  [key: string]: JsonValue
+}
+
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | JsonValue[]
+  | JsonObject
+
+/** Key/value config produced by configLoader and exposed via ctx.config. */
+export type AppConfig = Record<string, JsonValue>
+
 // ─── Logger ──────────────────────────────────────────────────
+
+/**
+ * Field values the engine passes to log calls: scalar metadata or an Error on
+ * the `error` key. Not restricted to JSON because Error instances are logged
+ * directly (the logger decides how to serialize them).
+ */
+export type LogFieldValue = string | number | boolean | null | Error
+export type LogFields = { readonly [key: string]: LogFieldValue }
 
 /**
  * Structured logger interface. The message is a short human-readable label
@@ -14,9 +46,9 @@ import type { Context, Hono, MiddlewareHandler } from 'hono'
  * a custom logger that serializes to JSON or your log pipeline's format.
  */
 export interface Logger {
-  info: (message: string, fields?: Record<string, unknown>) => void
-  warn: (message: string, fields?: Record<string, unknown>) => void
-  error: (message: string, fields?: Record<string, unknown>) => void
+  info: (message: string, fields?: LogFields) => void
+  warn: (message: string, fields?: LogFields) => void
+  error: (message: string, fields?: LogFields) => void
 }
 
 // ─── Render mode ──────────────────────────────────────────────
@@ -33,7 +65,10 @@ export type RenderMode = 'auto' | 'ssr' | 'csr'
 
 // ─── Routes ───────────────────────────────────────────────────
 
-export interface Route<TState = Record<string, unknown>> {
+/** Default page-data contract: JSON-serializable key/value state. */
+export type PageData = { [key: string]: JsonValue }
+
+export interface Route<TState = PageData> {
   path: string
   /**
    * Preact component that renders the page. Receives the data from getData
@@ -101,14 +136,14 @@ export interface RequestContext {
   request: Request
   mode: Mode
   /** App-specific environment (API keys, URLs, feature flags) */
-  env: Record<string, unknown>
+  env: Record<string, JsonValue>
   /**
    * Cached global config from configLoader (theme, features, etc.).
    *
    * Available in getData/beforeRender/onError. NOT automatically inlined
    * into SSR __DATA__. Pluck only what the page needs — see getData docs.
    */
-  config: Record<string, unknown>
+  config: AppConfig
 }
 
 // ─── Engine options ───────────────────────────────────────────
@@ -135,21 +170,21 @@ export interface AppOptions {
   /** Render mode override. Default: 'auto' (per-request detection). */
   renderMode?: RenderMode
   /** Resolve app-specific env from the request (API keys, headers, etc.) */
-  getEnv?: (c: Context) => Record<string, unknown>
+  getEnv?: (c: Context) => Record<string, JsonValue>
   /**
    * Global config fetcher. Result is cached and passed to every getData via ctx.config.
    * Receives an optional AbortSignal — use it to cancel long-running fetches when
    * configTimeout fires. If ignored, the engine still rejects via race, but the
    * underlying request keeps running.
    */
-  configLoader?: (signal?: AbortSignal) => Promise<Record<string, unknown>>
+  configLoader?: (signal?: AbortSignal) => Promise<AppConfig>
   /**
    * Optional selector to filter which config keys /api/config exposes to TV clients.
    * `ctx.config` in getData still gets the full config (unchanged).
    * Only the /api/config endpoint uses the selector.
    * No selector → returns full config (backward compat).
    */
-  configSelector?: (config: Record<string, unknown>) => Record<string, unknown>
+  configSelector?: (config: AppConfig) => AppConfig
   /**
    * Hard cap on config size in bytes.
    * If fetched config exceeds this, load() rejects with a size error.

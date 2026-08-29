@@ -5,7 +5,7 @@ import { detectMode } from './mode.js'
 import { ssrTemplate, csrShell } from './html.js'
 import { createConfigLoader, type ConfigLoader } from './config.js'
 import { registerRequestId, registerStaticAssets, registerTvShell } from './builders.js'
-import type { AppOptions, AppEnv, HonoApp, Logger, Mode, Route, RequestContext } from './types.js'
+import type { AppConfig, AppOptions, AppEnv, HonoApp, JsonValue, Logger, PageData, Route, RequestContext } from './types.js'
 import type { Context } from 'hono'
 
 /**
@@ -43,7 +43,7 @@ export function createApp(options: AppOptions): HonoApp {
   const maxDataSize = options.maxDataSize ?? 524_288
 
   // Config loader with cache (persists across requests on same isolate/process)
-  const config: ConfigLoader<Record<string, unknown>> | null = options.configLoader
+  const config: ConfigLoader<AppConfig> | null = options.configLoader
     ? createConfigLoader(options.configLoader, {
         maxConfigSize: options.maxConfigSize,
         configTimeout: options.configTimeout,
@@ -53,7 +53,7 @@ export function createApp(options: AppOptions): HonoApp {
       })
     : null
 
-  function resolveEnv(c: Context): Record<string, unknown> {
+  function resolveEnv(c: Context): Record<string, JsonValue> {
     return options.getEnv ? options.getEnv(c) : {}
   }
 
@@ -61,7 +61,7 @@ export function createApp(options: AppOptions): HonoApp {
   // the request, but it also must not be hidden. Degrade to an empty config
   // and log the failure with context (per Logging Rules) so the missing
   // config is observable in production instead of silently swallowed.
-  async function loadConfig(rid: string, phase: string): Promise<Record<string, unknown>> {
+  async function loadConfig(rid: string, phase: string): Promise<AppConfig> {
     if (!config) return {}
     try {
       return await config.load()
@@ -83,18 +83,20 @@ export function createApp(options: AppOptions): HonoApp {
   function fireAndForgetBeforeRender(
     route: Route,
     rid: string,
-    hookData: Partial<unknown>,
+    hookData: Partial<PageData>,
     phase: string,
   ): void {
     if (!route.beforeRender) return
     try {
-      const result = route.beforeRender(Object.freeze(hookData)) as unknown
-      if (result && typeof (result as Promise<void>).then === 'function') {
-        void (result as Promise<void>).catch((e) => {
+      // Sync throws are caught below. A rejected promise must not surface as an
+      // unhandled rejection — it gets its own catch (fire-and-forget contract).
+      const result = route.beforeRender(Object.freeze(hookData))
+      if (result instanceof Promise) {
+        void result.catch((e: any) => {
           logger.warn('[x15/engine] beforeRender failed', { requestId: rid, route: route.path, phase, error: e })
         })
       }
-    } catch (e) {
+    } catch (e: any) {
       logger.warn('[x15/engine] beforeRender failed', { requestId: rid, route: route.path, phase, error: e })
     }
   }
@@ -125,18 +127,35 @@ export function createApp(options: AppOptions): HonoApp {
   if (config) {
     app.get('/api/config', async (c) => {
       const start = performance.now()
-      const rid = c.get('requestId') as string
+      const rid = c.get('requestId')
       try {
         const cfg = await config.load()
         logger.info('[x15/engine] /api/config served', { requestId: rid, durationMs: performance.now() - start })
-        // Apply configSelector if provided — TV clients get trimmed payload
+        // Apply configSelector if provided — TV clients get trimmed payload.
+        // Plain Response return: c.json()'s JSONStringify<T> mapping over the
+        // recursive AppConfig type instantiates past TS's depth limit.
         const selected = options.configSelector ? options.configSelector(cfg) : cfg
-        return c.json(selected)
+        return new Response(JSON.stringify(selected), {
+          headers: { 'content-type': 'application/json' },
+        })
       } catch (err: any) {
         logger.error('[x15/engine] /api/config failed', { requestId: rid, error: err })
         return c.json({ error: err.message }, 500)
       }
     })
+  }
+
+  // Guard shared by the data and page handlers: detect if getData returned
+  // the full config object reference. Catches the common mistake:
+  // getData: (ctx) => ctx.config
+  // Does not catch spread ({ ...ctx.config }) — maxDataSize handles that.
+  function rejectFullConfigData(route: Route, data: Partial<PageData>, cfg: AppConfig, sink: string): void {
+    if (data !== cfg) return
+    throw new Error(
+      `[x15/engine] getData for route "${route.path}" returned the full config object. ` +
+      `This embeds megabytes into every ${sink}. ` +
+      `Return only the config values the page needs, e.g. { theme: ctx.config.theme }.`
+    )
   }
 
   // ── /api/data/* — page data endpoint for TV CSR ──
@@ -149,9 +168,9 @@ export function createApp(options: AppOptions): HonoApp {
   // The catch-all /api/data/* (registered after all specific routes) returns
   // 404 for unknown paths.
   function createDataHandler(route: Route) {
-    return async (c: Context) => {
+    return async (c: Context<AppEnv>) => {
       const start = performance.now()
-      const rid = c.get('requestId') as string
+      const rid = c.get('requestId')
       const params = c.req.param() ?? {}
 
       // validateParams: reject malformed params (treat as 404, same as
@@ -167,26 +186,21 @@ export function createApp(options: AppOptions): HonoApp {
         const ctx: RequestContext = {
           params,
           request: c.req.raw,
-          mode: 'csr' as Mode,
+          mode: 'csr',
           env,
           config: cfg,
         }
         const getData = route.getData
         const data = getData ? await getData(ctx) : {}
 
-        // Guard: detect if getData returned the full config object reference.
-        // Catches the common mistake: getData: (ctx) => ctx.config
-        // Does not catch spread ({ ...ctx.config }) — maxDataSize handles that.
-        if (data === cfg) {
-          throw new Error(
-            `[x15/engine] getData for route "${route.path}" returned the full config object. ` +
-            `This embeds megabytes into every API response. ` +
-            `Return only the config values the page needs.`
-          )
-        }
+        rejectFullConfigData(route, data, cfg, 'API response')
         const pathname = c.req.path.slice('/api/data'.length) || '/'
         logger.info('[x15/engine] /api/data served', { requestId: rid, path: pathname, durationMs: performance.now() - start })
-        return c.json(data)
+        // Plain Response return: c.json()'s JSONStringify<T> mapping over the
+        // recursive PageData type instantiates past TS's depth limit.
+        return new Response(JSON.stringify(data), {
+          headers: { 'content-type': 'application/json' },
+        })
       } catch (err: any) {
         const pathname = c.req.path.slice('/api/data'.length) || '/'
         logger.error('[x15/engine] /api/data failed', { requestId: rid, path: pathname, error: err })
@@ -215,7 +229,7 @@ export function createApp(options: AppOptions): HonoApp {
       }
 
       const start = performance.now()
-      const rid = c.get('requestId') as string
+      const rid = c.get('requestId')
       const env = resolveEnv(c)
       const cfg = await loadConfig(rid, 'rendering without config')
 
@@ -223,23 +237,14 @@ export function createApp(options: AppOptions): HonoApp {
         const ctx: RequestContext = {
           params: c.req.param() ?? {},
           request: c.req.raw,
-          mode: 'ssr' as Mode,
+          mode: 'ssr',
           env,
           config: cfg,
         }
         const getData = route.getData
         const data = getData ? await getData(ctx) : {}
 
-        // Guard: detect if getData returned the full config object reference.
-        // Catches the common mistake: getData: (ctx) => ctx.config
-        // Does not catch spread ({ ...ctx.config }) — maxDataSize handles that.
-        if (data === cfg) {
-          throw new Error(
-            `[x15/engine] getData for route "${route.path}" returned the full config object. ` +
-            `This embeds megabytes into every SSR response. ` +
-            `Return only the config values the page needs, e.g. { theme: ctx.config.theme }.`
-          )
-        }
+        rejectFullConfigData(route, data, cfg, 'SSR response')
         fireAndForgetBeforeRender(route, rid, data, '')
         const html = renderToString(h(route.component, { data }))
         // SSR data URL: tells client JS where to re-fetch data if it

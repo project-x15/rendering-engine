@@ -9,6 +9,12 @@ export { matchRoute } from './router.js'
 export { ssrTemplate, csrShell } from './html.js'
 
 export type {
+  JsonObject,
+  JsonValue,
+  AppConfig,
+  PageData,
+  LogFieldValue,
+  LogFields,
   Logger,
   Mode,
   RenderMode,

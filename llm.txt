@@ -63,8 +63,8 @@ RequestContext:
   params    Record<string, string>
   request   Request
   mode      'ssr' | 'csr'
-  env       Record<string, unknown>
-  config    Record<string, unknown> (cached global config)
+  env       Record<string, JsonValue>
+  config    AppConfig = Record<string, JsonValue> (cached global config)
 
 createConfigLoader(fetcher, options?) -> { load, reset }
   options.cacheKey?              string (L2 Cache API key; default 'https://x15-engine/config')
