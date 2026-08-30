@@ -26,19 +26,20 @@ test('large-config: maxDataSize throws when __DATA__ exceeds limit', async () =>
     maxDataSize: 1024, // 1KB limit — our data is 6MB, should throw
   })
 
-  // The throw from ssrTemplate is caught by the engine's .catch() handler,
-  // which renders an error page with the message in __DATA__.
+  // The throw from ssrTemplate is caught by the engine's error handler,
+  // which renders the fallback page — the size detail goes to logs, the
+  // __DATA__ carries the generic message.
   const res = await app.fetch(
     new Request('http://localhost/big', { headers: { 'user-agent': 'Mozilla/5.0' } }),
   )
   assert.equal(res.status, 200)
   const html = await res.text()
-  assert.ok(html.includes('exceeds limit'), `body should mention limit`)
-  assert.ok(html.includes('/big'), `body should mention route`)
+  assert.ok(html.includes('__DATA__'), 'error fallback must still produce __DATA__')
+  assert.ok(!html.includes('exceeds limit'), 'size-error detail must not reach the client')
   // Error is in __DATA__, not as raw HTML
   const data = extractData(html)
-  // SAFETY: the engine serializes the error message as a string in __DATA__.
-  assert.ok((data.error as string).includes('exceeds limit'))
+  // SAFETY: the engine serializes the sanitized error message in __DATA__.
+  assert.equal(data.error, 'Internal Server Error')
 })
 
 test('large-config: maxDataSize allows small __DATA__ through', async () => {

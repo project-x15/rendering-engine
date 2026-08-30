@@ -1,3 +1,4 @@
+import { toError } from './errors.js'
 import type { Logger } from './types.js'
 
 /**
@@ -57,23 +58,14 @@ export interface ConfigLoaderOptions {
   /** Logger for diagnostics. Defaults to console. */
   logger?: Logger
   /**
-   * Circuit breaker cooldown in ms after a config fetch failure.
-   * During cooldown the loader fails fast instead of retrying the fetcher.
-   * (When L2 is populated it serves the last-known-good config regardless.)
-   * Set to 0 to disable (immediate retry on every request). Default: 5000.
+   * Cooldown (ms) after a config fetch failure: fail fast during cooldown,
+   * retry after. 0 disables. Default: 5000.
    */
   circuitBreakerCooldownMs?: number
   /**
-   * App-level freshness TTL in milliseconds.
-   *
-   * When set, the loader serves cached config instantly while fresh (within
-   * TTL). When stale (past TTL), it serves the stale value immediately AND
-   * triggers a non-blocking background refresh from origin. The caller never
-   * waits for the refresh — they get the stale value instantly. The next
-   * load() after the refresh completes gets the fresh value. If the
-   * background refresh fails, the stale value persists.
-   *
-   * Default: undefined (no TTL, cache is always fresh until reset()).
+   * App-level freshness TTL in milliseconds. Past TTL the stale value is
+   * served immediately and refreshed in the background; the caller never
+   * waits. Default: no TTL.
    */
   configTtl?: number
 }
@@ -136,8 +128,8 @@ export function createConfigLoader<T>(
       // Corrupt entry (truncated write, schema change, manual tampering):
       // treat as absent so load falls through to the fetcher instead of
       // tripping the breaker on the same bad bytes until TTL expiry.
-      logger.warn('config: L2 cache entry unreadable — ignoring', {
-        error: err instanceof Error ? err : new Error(String(err)),
+      logger.warn('[x15/engine] config: L2 cache entry unreadable — ignoring', {
+        error: toError(err),
       })
       return null
     }
@@ -153,7 +145,7 @@ export function createConfigLoader<T>(
     const sizeMB = (sizeBytes / 1024 / 1024).toFixed(2)
     if (sizeBytes > 3_000_000) {
       logger.warn(
-        'config: size exceeds 3MB — Cache API (L2) may reject entries >4MB',
+        '[x15/engine] config: size exceeds 3MB — Cache API (L2) may reject entries >4MB',
         { sizeMB: Number(sizeMB) }
       )
     }
@@ -248,7 +240,7 @@ export function createConfigLoader<T>(
       try {
         const config = await fetchFromOrigin()
         checkSize(config)
-        storeInCacheApi(config).catch((err) => logger.warn('config: L2 cache write failed', { error: err }))
+        storeInCacheApi(config).catch((err) => logger.warn('[x15/engine] config: L2 cache write failed', { error: toError(err) }))
         if (myGen === generation) {
           cached = config
           cachedAt = Date.now()
@@ -277,12 +269,9 @@ export function createConfigLoader<T>(
 
     const myGen = generation
     pending = (async () => {
-      // Fail fast during cooldown (cold-start outage, L2 empty). When L2 is
-      // populated it short-circuits below before the fetcher runs.
       await checkCircuitBreaker()
 
       try {
-        // L2: Cache API (survives isolate restart on Workers)
         const fromCache = await loadFromCacheApi()
         if (fromCache !== null) {
           if (myGen === generation) {
@@ -296,8 +285,7 @@ export function createConfigLoader<T>(
 
         checkSize(config)
 
-        // Store in L2 (Cache API) — fire and forget, but surface failures
-        storeInCacheApi(config).catch((err) => logger.warn('config: L2 cache write failed', { error: err }))
+        storeInCacheApi(config).catch((err) => logger.warn('[x15/engine] config: L2 cache write failed', { error: toError(err) }))
 
         if (myGen === generation) {
           cached = config
@@ -305,9 +293,8 @@ export function createConfigLoader<T>(
         }
         return config
       } catch (err) {
-        // Record the failure so the breaker fails fast on the next request
-        // during cooldown. Last-known-good serving during outages is handled
-        // by the L2 short-circuit above, not here.
+        // Record the failure for breaker cooldown — L2 last-known-good
+        // serving is handled by the short-circuit above.
         if (myGen === generation) {
           failureCount++
           lastFailureTime = Date.now()

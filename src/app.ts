@@ -5,8 +5,15 @@ import { detectMode } from './mode.js'
 import { ssrTemplate, csrShell } from './html.js'
 import { createConfigLoader, type ConfigLoader } from './config.js'
 import { registerRequestId, registerStaticAssets, registerTvShell } from './builders.js'
-import type { AppConfig, AppOptions, AppEnv, HonoApp, JsonValue, Logger, PageData, Route, RequestContext } from './types.js'
+import { toError } from './errors.js'
+import type { AppConfig, AppOptions, AppEnv, HonoApp, JsonValue, Logger, Mode, PageData, Route, RequestContext } from './types.js'
 import type { Context } from 'hono'
+
+// Client-facing message for internal errors. Error detail (upstream messages,
+// stack fragments, file paths) must never reach responses — it goes to the
+// structured log keyed by requestId instead. Apps that want meaningful error
+// data on the page use route.onError (app-authored, not sanitized).
+const GENERIC_ERROR_MESSAGE = 'Internal Server Error'
 
 /**
  * Create a dual-mode rendering app.
@@ -65,8 +72,8 @@ export function createApp(options: AppOptions): HonoApp {
     if (!config) return {}
     try {
       return await config.load()
-    } catch (err: any) {
-      logger.warn('[x15/engine] config: load failed', { requestId: rid, phase, error: err })
+    } catch (err) {
+      logger.warn('[x15/engine] config: load failed', { requestId: rid, phase, error: toError(err) })
       return {}
     }
   }
@@ -92,12 +99,12 @@ export function createApp(options: AppOptions): HonoApp {
       // unhandled rejection — it gets its own catch (fire-and-forget contract).
       const result = route.beforeRender(Object.freeze(hookData))
       if (result instanceof Promise) {
-        void result.catch((e: any) => {
-          logger.warn('[x15/engine] beforeRender failed', { requestId: rid, route: route.path, phase, error: e })
+        void result.catch((e) => {
+          logger.warn('[x15/engine] beforeRender failed', { requestId: rid, route: route.path, phase, error: toError(e) })
         })
       }
-    } catch (e: any) {
-      logger.warn('[x15/engine] beforeRender failed', { requestId: rid, route: route.path, phase, error: e })
+    } catch (e) {
+      logger.warn('[x15/engine] beforeRender failed', { requestId: rid, route: route.path, phase, error: toError(e) })
     }
   }
 
@@ -138,9 +145,9 @@ export function createApp(options: AppOptions): HonoApp {
         return new Response(JSON.stringify(selected), {
           headers: { 'content-type': 'application/json' },
         })
-      } catch (err: any) {
-        logger.error('[x15/engine] /api/config failed', { requestId: rid, error: err })
-        return c.json({ error: err.message }, 500)
+      } catch (err) {
+        logger.error('[x15/engine] /api/config failed', { requestId: rid, error: toError(err) })
+        return c.json({ error: GENERIC_ERROR_MESSAGE }, 500)
       }
     })
   }
@@ -173,16 +180,17 @@ export function createApp(options: AppOptions): HonoApp {
       const rid = c.get('requestId')
       const params = c.req.param() ?? {}
 
-      // validateParams: reject malformed params (treat as 404, same as
-      // the old matchRoute behavior where validation failure = no match).
-      if (route.validateParams && !route.validateParams(params)) {
-        return c.json({ error: 'Not found' }, 404)
-      }
-
-      const env = resolveEnv(c)
-      const cfg = await loadConfig(rid, 'serving data without config')
-
       try {
+        // validateParams: reject malformed params (treat as 404, same as
+        // the old matchRoute behavior where validation failure = no match).
+        // A throwing validator or a throwing getEnv lands in the catch below
+        // instead of escaping to Hono's default handler.
+        if (route.validateParams && !route.validateParams(params)) {
+          return c.json({ error: 'Not found' }, 404)
+        }
+
+        const env = resolveEnv(c)
+        const cfg = await loadConfig(rid, 'serving data without config')
         const ctx: RequestContext = {
           params,
           request: c.req.raw,
@@ -194,6 +202,9 @@ export function createApp(options: AppOptions): HonoApp {
         const data = getData ? await getData(ctx) : {}
 
         rejectFullConfigData(route, data, cfg, 'API response')
+        // Analytics/side-effect parity with SSR: TV clients consume page data
+        // exclusively through this endpoint, so the hook fires here too.
+        fireAndForgetBeforeRender(route, rid, data, '')
         const pathname = c.req.path.slice('/api/data'.length) || '/'
         logger.info('[x15/engine] /api/data served', { requestId: rid, path: pathname, durationMs: performance.now() - start })
         // Plain Response return: c.json()'s JSONStringify<T> mapping over the
@@ -201,10 +212,10 @@ export function createApp(options: AppOptions): HonoApp {
         return new Response(JSON.stringify(data), {
           headers: { 'content-type': 'application/json' },
         })
-      } catch (err: any) {
+      } catch (err) {
         const pathname = c.req.path.slice('/api/data'.length) || '/'
-        logger.error('[x15/engine] /api/data failed', { requestId: rid, path: pathname, error: err })
-        return c.json({ error: err.message }, 500)
+        logger.error('[x15/engine] /api/data failed', { requestId: rid, path: pathname, error: toError(err) })
+        return c.json({ error: GENERIC_ERROR_MESSAGE }, 500)
       }
     }
   }
@@ -223,22 +234,39 @@ export function createApp(options: AppOptions): HonoApp {
 
     // Page route — mode detection + SSR
     app.get(route.path, async (c) => {
-      const mode = renderMode === 'auto' ? modeDetector(c.req.raw) : renderMode
+      const rid = c.get('requestId')
+      let mode: Mode
+      if (renderMode === 'auto') {
+        try {
+          mode = modeDetector(c.req.raw)
+        } catch (err) {
+          // A throwing detector is app code — it must not escape to Hono's
+          // bare 500. Log it and fall back to the engine default ('ssr').
+          logger.warn('[x15/engine] detectMode failed', { requestId: rid, route: route.path, error: toError(err) })
+          mode = 'ssr'
+        }
+      } else {
+        mode = renderMode
+      }
       if (mode === 'csr') {
         return c.html(csrShell({ cssPath: tvCss, jsPath: tvJs, title, headContent }))
       }
 
       const start = performance.now()
-      const rid = c.get('requestId')
-      const env = resolveEnv(c)
       const cfg = await loadConfig(rid, 'rendering without config')
 
       try {
+        const params = c.req.param() ?? {}
+        // Same contract as /api/data: invalid params = no match = 404.
+        // A throwing validator is handled by the catch below.
+        if (route.validateParams && !route.validateParams(params)) {
+          return c.json({ error: 'Not found' }, 404)
+        }
         const ctx: RequestContext = {
-          params: c.req.param() ?? {},
+          params,
           request: c.req.raw,
           mode: 'ssr',
-          env,
+          env: resolveEnv(c),
           config: cfg,
         }
         const getData = route.getData
@@ -251,32 +279,34 @@ export function createApp(options: AppOptions): HonoApp {
         // discards the server-rendered HTML. Client reads #app[data-ssr-url]
         // and calls fetch() to get fresh __DATA__-equivalent JSON.
         const ssrDataUrl = '/api/data' + c.req.path
-        const res = c.html(ssrTemplate({ html, data, cssPath: webCss, jsPath: webJs, title, headContent, routePath: route.path, maxDataSize, ssrDataUrl, dev }))
+        const res = c.html(ssrTemplate({ html, data, cssPath: webCss, jsPath: webJs, title, headContent, routePath: route.path, maxDataSize, ssrDataUrl, dev, logger }))
         if (cacheControl) res.headers.set('Cache-Control', cacheControl)
         logger.info('[x15/engine] SSR completed', { requestId: rid, route: route.path, durationMs: performance.now() - start })
         return res
-      } catch (err: any) {
-        // Error path: render with fallback data.
-        // Wrap in try/catch because renderToString can throw even in the
-        // error path. If it does, produce a minimal fallback HTML instead
-        // of an unhandled exception.
+      } catch (err) {
+        // Error path: render with fallback data. The detail goes to the log
+        // (keyed by requestId); the client gets the app's onError data or the
+        // generic message — never raw err.message, which can leak internals.
+        // The catch binding is unknown; Route.onError's contract is (err: Error),
+        // so coerce before handing it to app code.
+        const error = toError(err)
+        logger.error('[x15/engine] SSR getData failed', { requestId: rid, route: route.path, error })
         try {
-          const errorData = route.onError ? route.onError(err) : { error: err.message }
+          const errorData = route.onError ? route.onError(error) : { error: GENERIC_ERROR_MESSAGE }
           fireAndForgetBeforeRender(route, rid, errorData, ' in error path')
           const html = renderToString(h(route.component, { data: errorData }))
           const ssrDataUrl = '/api/data' + c.req.path
-          const res = c.html(ssrTemplate({ html, data: errorData, cssPath: webCss, jsPath: webJs, title, headContent, routePath: route.path, maxDataSize, ssrDataUrl, dev }))
+          const res = c.html(ssrTemplate({ html, data: errorData, cssPath: webCss, jsPath: webJs, title, headContent, routePath: route.path, maxDataSize, ssrDataUrl, dev, logger }))
           if (cacheControl) res.headers.set('Cache-Control', cacheControl)
           logger.info('[x15/engine] SSR completed (error fallback)', { requestId: rid, route: route.path, durationMs: performance.now() - start })
           return res
-        } catch (renderErr: any) {
+        } catch (renderErr) {
           // Final fallback: renderToString failed in the error path.
           // Produce a minimal HTML page so the client gets something.
-          const msg = renderErr instanceof Error ? renderErr.message : String(renderErr)
-          logger.error('[x15/engine] SSR error fallback also failed', { requestId: rid, route: route.path, error: renderErr })
+          logger.error('[x15/engine] SSR error fallback also failed', { requestId: rid, route: route.path, error: toError(renderErr) })
           const fallbackHtml = ssrTemplate({
             html: '<p>Render error</p>',
-            data: { error: msg },
+            data: { error: GENERIC_ERROR_MESSAGE },
             cssPath: webCss,
             jsPath: webJs,
             title,
@@ -285,6 +315,7 @@ export function createApp(options: AppOptions): HonoApp {
             maxDataSize,
             ssrDataUrl: '/api/data' + c.req.path,
             dev,
+            logger,
           })
           const res = c.html(fallbackHtml, 500)
           if (cacheControl) res.headers.set('Cache-Control', cacheControl)

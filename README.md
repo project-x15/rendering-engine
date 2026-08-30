@@ -221,9 +221,9 @@ Returns a Hono app. The app handles four kinds of requests.
 
 `getData` receives a `RequestContext` with `params`, `request`, `mode`, `env`, and `config`. Return only the data the page needs. Returning the full config object embeds megabytes into every HTML response.
 
-`beforeRender` runs after data is fetched but before the component renders. Use it for side effects like analytics. It may be sync or async — the engine does **not** await it (fire-and-forget), so a slow hook cannot delay the SSR response. A sync throw or a rejected promise is logged and isolated; the render always continues. On serverless runtimes the isolate may be torn down once the response is flushed, so don't rely on async work completing after the response.
+`beforeRender` runs after data is fetched but before the component renders. It fires on both data-serving paths: SSR page responses and `/api/data/*` responses (the TV client's only data path), so analytics hooks fire once per served payload in either mode. Use it for side effects like analytics. It may be sync or async — the engine does **not** await it (fire-and-forget), so a slow hook cannot delay the response. A sync throw or a rejected promise is logged and isolated; the render always continues. On serverless runtimes the isolate may be torn down once the response is flushed, so don't rely on async work completing after the response.
 
-`onError` catches errors from `getData`. Return a fallback data object. Without it, the engine renders `{ error: message }`.
+`onError` catches errors from `getData`. Return a fallback data object. Without it, the engine renders `{ error: 'Internal Server Error' }`. Error responses never include raw `err.message` — internal details (upstream errors, paths) go to the structured log keyed by `requestId`, and clients get the generic message. Apps that need meaningful error states use `onError` (app-authored, passed through unsanitized).
 
 ### `createConfigLoader(fetcher, options?)`
 

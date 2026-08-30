@@ -112,7 +112,10 @@ test('hydrate: getData returning full config object is detected and thrown', asy
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
   const data = extractData(html)
-  assert.ok(String(data.error).includes('config'), `error must mention config: ${data.error}`)
+  // The guard's detail goes to logs; the client sees only the generic message.
+  // The security property is the leaked config never reaching __DATA__.
+  assert.equal(data.error, 'Internal Server Error', 'guard error must trigger the error fallback')
+  assert.ok(!html.includes('"features"'), 'leaked config must not be embedded in __DATA__')
 })
 
 test('hydrate: config spread does not trigger reference guard but maxDataSize catches it', async () => {
@@ -245,7 +248,8 @@ test('hydrate: error with no onError produces {error} in __DATA__', async () => 
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
   const data = extractData(html)
-  assert.equal(data.error, 'unhandled', 'default error fallback must be in __DATA__')
+  // Detail goes to logs; client sees the generic message only.
+  assert.equal(data.error, 'Internal Server Error', 'default error fallback must be generic in __DATA__')
 })
 
 // ── 8. Data consistency: same route, same result ───────────────────────
@@ -290,7 +294,11 @@ test('hydrate: secrets in getData end up in __DATA__ (app responsibility)', asyn
 test('hydrate: ssrTemplate warns when __DATA__ exceeds 100KB threshold', () => {
   const warnings: string[] = []
   const origWarn = console.warn
-  console.warn = (...args: unknown[]) => { warnings.push(args.join(' ')) }
+  // Structured warn: (message, fields). Stringify fields — plain join drops
+  // them to [object Object] and the sizeKB assertion below fails.
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(a => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' '))
+  }
   try {
     const bigData = { items: Array.from({ length: 5000 }, (_, i) => ({ id: i, name: 'x'.repeat(50) })) }
     ssrTemplate({ html: '<p>big</p>', data: bigData, cssPath: '/c.css', jsPath: '/j.js', routePath: '/big', dev: true })
@@ -514,7 +522,7 @@ test('hydrate: async getData throwing is caught by error path', async () => {
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
   const data = extractData(html)
-  assert.equal(data.error, 'async fail', 'async getData errors must be caught')
+  assert.equal(data.error, 'Internal Server Error', 'async getData errors must be caught and sanitized')
 })
 
 // ── 24. onError returning non-object ───────────────────────────────────

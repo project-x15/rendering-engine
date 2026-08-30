@@ -4,7 +4,7 @@ import { h } from 'preact'
 import { createApp } from '../src/app.js'
 import type { MiddlewareHandler } from 'hono'
 import type { AppConfig, Route, AppOptions, PageData } from '../src/types.js'
-import { captureWarn, captureLogger } from './helpers.js'
+import { captureWarn, captureLogger, extractData } from './helpers.js'
 
 const TestPage = ({ data }: { data: Partial<PageData> }) => h('div', null, String(data.title ?? 'empty'))
 
@@ -178,6 +178,108 @@ test('/api/data uses Hono router — validateParams rejection returns 404', asyn
   assert.equal(bad.status, 404)
 })
 
+test('page route: validateParams rejection returns 404 (SSR parity with /api/data)', async () => {
+  const app = makeApp({
+    routes: [{
+      path: '/guarded/:id',
+      component: TestPage,
+      getData: (ctx) => ({ title: 'Guarded ' + ctx.params.id }),
+      validateParams: (p) => /^\d+$/.test(p.id),
+    }],
+    configLoader: async () => ({}),
+  })
+  const ok = await fetchHtml(app, '/guarded/42')
+  assert.ok(ok.includes('Guarded 42'), 'valid params render normally')
+  const bad = await app.fetch(new Request('http://localhost/guarded/abc'))
+  assert.equal(bad.status, 404)
+  assert.equal(bad.headers.get('content-type'), 'application/json')
+  const json: any = await bad.json()
+  assert.equal(json.error, 'Not found')
+})
+
+test('page route: throwing validateParams lands in the error path, not a bare 500', async () => {
+  const app = makeApp({
+    routes: [{
+      path: '/guarded/:id',
+      component: TestPage,
+      getData: (ctx) => ({ title: 'Guarded ' + ctx.params.id }),
+      onError: () => ({ title: 'Recovered' }),
+      validateParams: () => { throw new Error('validator boom') },
+    }],
+    configLoader: async () => ({}),
+  })
+  const html = await fetchHtml(app, '/guarded/42')
+  assert.ok(html.includes('Recovered'), 'throwing validator goes through onError fallback')
+})
+
+test('/api/data: beforeRender fires (TV analytics parity with SSR)', async () => {
+  let calls = 0
+  const app = makeApp({
+    routes: [{
+      path: '/counted',
+      component: TestPage,
+      getData: () => ({ title: 'Counted' }),
+      beforeRender: () => { calls++ },
+    }],
+  })
+  const res = await app.fetch(new Request('http://localhost/api/data/counted'))
+  assert.equal(res.status, 200)
+  assert.equal(calls, 1, 'beforeRender must fire for /api/data responses')
+})
+
+test('/api/data: beforeRender receives the same frozen data payload as the response', async () => {
+  const seen: unknown[] = []
+  const app = makeApp({
+    routes: [{
+      path: '/counted',
+      component: TestPage,
+      getData: () => ({ title: 'Counted' }),
+      beforeRender: (data) => { seen.push(data) },
+    }],
+  })
+  const res = await app.fetch(new Request('http://localhost/api/data/counted'))
+  const json: any = await res.json()
+  assert.equal(Object.isFrozen(seen[0]), true, 'hook data is frozen')
+  assert.deepEqual(seen[0], json, 'hook data equals served payload')
+})
+
+test('getEnv: throwing degrades through the error path — onError fallback + structured log', async () => {
+  const { logger, logs } = captureLogger()
+  const app = makeApp({ getEnv: () => { throw new Error('env boom') }, logger })
+  const res = await app.fetch(new Request('http://localhost/'))
+  assert.equal(res.status, 200, 'error path renders the onError fallback page')
+  const html = await res.text()
+  assert.ok(html.includes('Error: env boom'), 'onError data rendered')
+  assert.ok(
+    logs.some((l) => l.level === 'error' && /SSR getData failed/.test(l.message)),
+    'failure must be logged with structured context, not escape to Hono',
+  )
+})
+
+test('getEnv: throwing on /api/data returns a structured 500, not Hono default', async () => {
+  const { logger, logs } = captureLogger()
+  const app = makeApp({ getEnv: () => { throw new Error('env boom') }, logger })
+  const res = await app.fetch(new Request('http://localhost/api/data'))
+  assert.equal(res.status, 500)
+  const json: any = await res.json()
+  assert.equal(json.error, 'Internal Server Error')
+  assert.ok(
+    logs.some((l) => l.level === 'error' && /\/api\/data failed/.test(l.message)),
+    'failure must be logged with structured context',
+  )
+})
+
+test('detectMode: throwing detector degrades to SSR with a warn log', async () => {
+  const { logger, logs } = captureLogger()
+  const app = makeApp({ detectMode: () => { throw new Error('detector boom') }, logger })
+  const html = await fetchHtml(app, '/')
+  assert.ok(html.includes('__DATA__'), 'must fall back to SSR, not a bare 500')
+  assert.ok(
+    logs.some((l) => l.level === 'warn' && /detectMode failed/.test(l.message)),
+    'detector failure must be logged as warn',
+  )
+})
+
 // ── Config ──
 
 test('config: passed to getData via ctx.config', async () => {
@@ -229,6 +331,66 @@ test('SSR: getData error triggers onError fallback', async () => {
   assert.ok(html.includes('__DATA__'))
 })
 
+test('SSR: default error fallback is sanitized — generic to client, detail in logs', async () => {
+  const { logger, logs } = captureLogger()
+  const app = makeApp({
+    logger,
+    routes: [{
+      path: '/fail',
+      component: TestPage,
+      getData: () => { throw new Error('secret db details') },
+    }],
+  })
+  const html = await fetchHtml(app, '/fail')
+  // Client sees only the generic message — internal detail must not leak.
+  assert.deepEqual(extractData(html), { error: 'Internal Server Error' })
+  assert.ok(!html.includes('secret db details'), 'raw error message must not appear in HTML')
+  // The full error goes to the log, keyed by requestId for debugging.
+  const entry = logs.find((l) => l.level === 'error' && /getData failed/.test(l.message))
+  assert.ok(entry, 'original error must be logged')
+  assert.ok(String(entry!.fields!.error).includes('secret db details'),
+    'logged error must keep the original detail')
+})
+
+test('/api/data: 500 error response is sanitized — detail in logs only', async () => {
+  const { logger, logs } = captureLogger()
+  const app = makeApp({
+    logger,
+    routes: [{
+      path: '/fail',
+      component: TestPage,
+      getData: () => { throw new Error('secret db details') },
+    }],
+  })
+  const res = await app.fetch(new Request('http://localhost/api/data/fail'))
+  assert.equal(res.status, 500)
+  const json: any = await res.json()
+  assert.deepEqual(json, { error: 'Internal Server Error' })
+  const entry = logs.find((l) => l.level === 'error' && /api\/data.*failed/.test(l.message))
+  assert.ok(entry, 'original error must be logged')
+  assert.ok(String(entry!.fields!.error).includes('secret db details'),
+    'logged error must keep the original detail')
+})
+
+test('SSR: onError receives a coerced Error even when getData throws a non-Error', async () => {
+  // getData may throw anything (a string, a plain object). The Route.onError
+  // contract is (err: Error) — the engine must coerce before calling.
+  const received: unknown[] = []
+  const app = makeApp({
+    routes: [{
+      path: '/str',
+      component: TestPage,
+      getData: () => { throw 'plain string' },
+      onError: (err) => { received.push(err); return { recovered: true } },
+    }],
+  })
+  const html = await fetchHtml(app, '/str')
+  assert.ok(html.includes('__DATA__'))
+  assert.equal(received.length, 1)
+  assert.ok(received[0] instanceof Error, 'onError must receive an Error instance')
+  assert.equal((received[0] as Error).message, 'plain string', 'coerced message must preserve the thrown value')
+})
+
 // ── Config load failure: graceful degradation, not silent swallow ──
 //
 // Reproduces the cold-start "first request fails" symptom: config.load() rejects
@@ -276,7 +438,8 @@ test('/api/config: config load failure still surfaces 500 to TV clients', async 
   const res = await app.fetch(new Request('http://localhost/api/config'))
   assert.equal(res.status, 500)
   const json: any = await res.json()
-  assert.equal(json.error, 'fetch failed')
+  // Detail goes to logs; TV clients see the generic message only.
+  assert.equal(json.error, 'Internal Server Error')
 })
 
 test('SSR: config failure retries on next request (failure not cached)', async () => {
@@ -367,40 +530,35 @@ test('SSR: async beforeRender does not block the response', async () => {
 // ── dev option: large __DATA__ warning wired through the app ────────────
 
 test('SSR: dev option surfaces large __DATA__ warning through the app', async () => {
-  const cap = captureWarn()
-  try {
-    const app = makeApp({
-      dev: true,
-      routes: [{
-        path: '/big',
-        component: TestPage,
-        getData: () => ({ title: 'x'.repeat(150_000) }),
-      }],
-    })
-    await fetchHtml(app, '/big')
-    const warned = cap.messages.some((args) => /SSR __DATA__ is/.test(String(args[0])))
-    assert.ok(warned, 'dev:true app should warn on large __DATA__')
-  } finally {
-    cap.restore()
-  }
+  const { logger, logs } = captureLogger()
+  const app = makeApp({
+    dev: true,
+    logger,
+    routes: [{
+      path: '/big',
+      component: TestPage,
+      getData: () => ({ title: 'x'.repeat(150_000) }),
+    }],
+  })
+  await fetchHtml(app, '/big')
+  const warn = logs.find((l) => l.level === 'warn' && /__DATA__ large/.test(l.message))
+  assert.ok(warn, 'dev:true app should warn on large __DATA__ via the injected logger')
+  assert.equal(warn!.fields!.route, '/big')
 })
 
 test('SSR: dev unset (default) does not warn on large __DATA__', async () => {
-  const cap = captureWarn()
-  try {
-    const app = makeApp({
-      routes: [{
-        path: '/big',
+  const { logger, logs } = captureLogger()
+  const app = makeApp({
+    logger,
+    routes: [{
+      path: '/big',
       component: TestPage,
-        getData: () => ({ title: 'x'.repeat(150_000) }),
-      }],
-    })
-    await fetchHtml(app, '/big')
-    const warned = cap.messages.some((args) => /SSR __DATA__ is/.test(String(args[0])))
-    assert.ok(!warned, 'default (dev off) must not warn on large __DATA__')
-  } finally {
-    cap.restore()
-  }
+      getData: () => ({ title: 'x'.repeat(150_000) }),
+    }],
+  })
+  await fetchHtml(app, '/big')
+  const warn = logs.find((l) => l.level === 'warn' && /__DATA__ large/.test(l.message))
+  assert.ok(!warn, 'default (dev off) must not warn on large __DATA__')
 })
 
 // ── Concurrent SSR: data via props, not shared state (race condition fix) ──
@@ -609,8 +767,9 @@ test('/api/data: getData returning full config object returns 500', async () => 
   const res = await app.fetch(new Request('http://localhost/api/data/leak'))
   assert.equal(res.status, 500)
   const json: any = await res.json()
-  assert.ok(/returned the full config object/.test(json.error),
-    'error must explain the config leak mistake')
+  // Guard detail goes to the log; the API response is sanitized.
+  assert.equal(json.error, 'Internal Server Error')
+  assert.ok(!JSON.stringify(json).includes('theme'), 'config must not leak into the response')
 })
 
 // ── serveStatic: asset route registration ──────────────────────────────

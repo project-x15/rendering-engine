@@ -91,6 +91,11 @@ export interface Step {
   mode?: Mode
 }
 
+// Spec value for sanitized error responses. Deliberately NOT imported from
+// the engine — the reference model is an independent spec; sharing the
+// constant would let an engine-side typo pass the simulation.
+const GENERIC_ERROR = 'Internal Server Error'
+
 // Run a precomputed op list through a fresh app, returning the trace + world
 export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildRunOptions): Promise<{ steps: Step[]; world: World }> {
   let { app, world, bag, setBatchMode, setSyncMode } = buildRun(renderMode, opts)
@@ -143,7 +148,6 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
       // Resolve the fetch via PRNG; predictConfig advances the model once
       let batchCfg: AppConfig = {}
       let batchCfgOk = true
-      let batchCfgErr = ''
       if (bag.size > 0) {
         const cfgRes = predictConfig(sim)
         // Sync world with model: the bag fetcher bypasses makeFetcher(world),
@@ -157,7 +161,6 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
           await bag.resolveOne(rng, batchCfg)
         } else {
           batchCfgOk = false
-          batchCfgErr = cfgRes.err
           world.failNext = false // consume the flag (inner fetcher would have)
           await bag.rejectOne(rng, new Error(cfgRes.err))
         }
@@ -166,7 +169,6 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
         const cfgRes = predictConfig(sim)
         batchCfgOk = cfgRes.ok
         batchCfg = cfgRes.ok ? cfgRes.cfg : {}
-        if (!cfgRes.ok) batchCfgErr = cfgRes.err
       }
 
       const responses = await Promise.all(responsePromises)
@@ -192,7 +194,7 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
             const tag = routeTagFor(subOp.path)!
             const cfg = batchCfgOk ? batchCfg : {}
             if (tag === 'flaky' || tag === 'guarded') {
-              payload = tag === 'guarded' ? { recovered: true, msg: 'nope' } : { error: 'boom' }
+              payload = tag === 'guarded' ? { recovered: true, msg: 'nope' } : { error: GENERIC_ERROR }
             } else if (tag === 'static') {
               payload = {}
             } else {
@@ -215,13 +217,14 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
             const cfg = batchCfgOk ? batchCfg : {}
             if (tag === 'flaky' || tag === 'guarded') {
               assert.equal(res.status, 500, 'batch api: throwing getData → 500')
-              payload = { error: tag === 'flaky' ? 'boom' : 'nope' }
+              payload = { error: GENERIC_ERROR }
             } else if (tag === 'static') {
               assert.equal(res.status, 200)
               payload = {}
             } else {
               assert.equal(res.status, 200)
               payload = expectedData(tag, matched.params, 'csr', cfg, ('/api/data' + subOp.path).length)
+              if (tag === 'counted') sim.beforeRenderCalls++ // hook fires on /api/data too
             }
           }
           assert.deepEqual(json, payload, `batch api /api/data${subOp.path} payload mismatch`)
@@ -230,8 +233,8 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
           const json: any = await res.json()
           if (!batchCfgOk) {
             assert.equal(res.status, 500, 'batch /api/config down → 500')
-            assert.deepEqual(json, { error: batchCfgErr })
-            steps.push({ op: subOp, status: res.status, bodyKind: 'json', payload: { error: batchCfgErr } })
+            assert.deepEqual(json, { error: GENERIC_ERROR })
+            steps.push({ op: subOp, status: res.status, bodyKind: 'json', payload: { error: GENERIC_ERROR } })
           } else {
             assert.equal(res.status, 200)
             assert.deepEqual(json, batchCfg, 'batch /api/config payload mismatch')
@@ -278,7 +281,7 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
           if (tag === 'guarded') {
             payload = { recovered: true, msg: 'nope' }
           } else {
-            payload = { error: 'boom' }
+            payload = { error: GENERIC_ERROR }
           }
         } else if (tag === 'static') {
           payload = {}
@@ -310,7 +313,7 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
         const cfg = cfgRes.ok ? cfgRes.cfg : {}
         if (tag === 'flaky' || tag === 'guarded') {
           assert.equal(res.status, 500, 'api: throwing getData → 500')
-          payload = { error: tag === 'flaky' ? 'boom' : 'nope' }
+          payload = { error: GENERIC_ERROR }
         } else if (tag === 'static') {
           assert.equal(res.status, 200)
           payload = {}
@@ -318,6 +321,7 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
           assert.equal(res.status, 200)
           // /api/data uses mode 'csr'; getEnv uses c.req.path which is '/api/data' + op.path
           payload = expectedData(tag, matched.params, 'csr', cfg, ('/api/data' + op.path).length)
+          if (tag === 'counted') sim.beforeRenderCalls++ // hook fires on /api/data too
         }
       }
       assert.deepEqual(json, payload, `api /api/data${op.path} payload mismatch`)
@@ -329,8 +333,8 @@ export async function simulate(ops: Op[], renderMode?: RenderMode, opts?: BuildR
     const json: any = await res.json()
     if (!cfgRes.ok) {
       assert.equal(res.status, 500, '/api/config down → 500')
-      assert.deepEqual(json, { error: cfgRes.err })
-      steps.push({ op, status: res.status, bodyKind: 'json', payload: { error: cfgRes.err } })
+      assert.deepEqual(json, { error: GENERIC_ERROR })
+      steps.push({ op, status: res.status, bodyKind: 'json', payload: { error: GENERIC_ERROR } })
     } else {
       assert.equal(res.status, 200)
       assert.deepEqual(json, cfgRes.cfg, '/api/config payload mismatch')
@@ -455,7 +459,7 @@ export async function simulateConcurrent(
 
       let payload: JsonValue
       if (tag === 'flaky' || tag === 'guarded') {
-        payload = tag === 'guarded' ? { recovered: true, msg: 'nope' } : { error: 'boom' }
+        payload = tag === 'guarded' ? { recovered: true, msg: 'nope' } : { error: GENERIC_ERROR }
       } else if (tag === 'static') {
         payload = {}
       } else {

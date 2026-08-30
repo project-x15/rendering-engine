@@ -147,7 +147,8 @@ test('DST: config failure does not poison cache — retry succeeds', async () =>
   const r1 = await app.fetch(new Request('http://localhost/api/config'))
   assert.equal(r1.status, 500)
   const j1: any = await r1.json()
-  assert.equal(j1.error, 'config-down')
+  // Detail goes to logs; TV clients see the generic message only.
+  assert.equal(j1.error, 'Internal Server Error')
   assert.equal(world.fetchCount, 1)
   // Failure must NOT be cached — next request refetches and succeeds
   const r2 = await app.fetch(new Request('http://localhost/api/config'))
@@ -157,14 +158,14 @@ test('DST: config failure does not poison cache — retry succeeds', async () =>
   assert.equal(world.fetchCount, 2, 'failed fetch must not cache; success refetches')
 })
 
-test('DST: error routes are deterministic — flaky always 500/{error}, guarded always recovers', async () => {
+test('DST: error routes are deterministic — flaky always 500/generic error, guarded always recovers', async () => {
   const { app } = buildRun()
   const r1 = await app.fetch(new Request('http://localhost/api/data/flaky'))
   assert.equal(r1.status, 500)
-  assert.deepEqual(await r1.json(), { error: 'boom' })
+  assert.deepEqual(await r1.json(), { error: 'Internal Server Error' })
   const r2 = await app.fetch(new Request('http://localhost/flaky', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const d2 = extractDataJson(await r2.text())
-  assert.deepEqual(d2, { error: 'boom' })
+  assert.deepEqual(d2, { error: 'Internal Server Error' })
   const r3 = await app.fetch(new Request('http://localhost/guarded', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const d3 = extractDataJson(await r3.text())
   assert.deepEqual(d3, { recovered: true, msg: 'nope' })
