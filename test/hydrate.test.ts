@@ -4,7 +4,7 @@ import { h } from 'preact'
 import { createApp } from '../src/app.js'
 import { ssrTemplate } from '../src/html.js'
 import { extractData } from './helpers.js'
-import type { Route, RequestContext } from '../src/types.js'
+import type { AppConfig, Route, RequestContext } from '../src/types.js'
 
 // ═════════════════════════════════════════════════════════════════════════
 //  Hydration Error Tests
@@ -55,13 +55,17 @@ test('hydrate: undefined in getData is dropped by JSON.stringify', async () => {
 
 test('hydrate: Date in getData serializes to string', async () => {
   const d = new Date('2026-07-06T00:00:00Z')
-  const routes: Route[] = [{ path: '/', component: Cmp, getData: () => ({ date: d }) }]
+  // SAFETY: Date is deliberately passed as a non-JsonValue contract-violation probe;
+  // JSON.stringify serializes it to an ISO string, which the value assertion below proves.
+  // Route<{date: Date}> is NOT assignable to Route[] (Date ∉ JsonValue) — the engine
+  // deliberately tolerates it at runtime (see maxDataSize/JSON.stringify semantics),
+  // so the value is laundered to the declared state type via `as never`.
+  const routes: Route[] = [{ path: '/', component: Cmp, getData: () => ({ date: d as never }) }]
   const app = createApp({ routes })
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
   const data = extractData(html)
-  assert.equal(typeof data.date, 'string', 'Date must serialize to string via JSON.stringify')
-  assert.equal(data.date, d.toISOString())
+  assert.equal(data.date, d.toISOString(), 'Date must serialize to string via JSON.stringify')
 })
 
 test('hydrate: NaN in getData serializes to null', async () => {
@@ -83,7 +87,9 @@ test('hydrate: Infinity in getData serializes to null', async () => {
 })
 
 test('hydrate: BigInt in getData throws (not serializable)', async () => {
-  const routes: Route[] = [{ path: '/', component: Cmp, getData: () => ({ val: BigInt(42) }) }]
+  // SAFETY: BigInt is deliberately passed as a non-JsonValue contract-violation probe;
+  // JSON.stringify throws on BigInt, which the test expects to produce an error fallback.
+  const routes: Route[] = [{ path: '/', component: Cmp, getData: () => ({ val: BigInt(42) as never }) }]
   const app = createApp({ routes })
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
@@ -106,7 +112,10 @@ test('hydrate: getData returning full config object is detected and thrown', asy
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
   const data = extractData(html)
-  assert.ok(typeof data.error === 'string' && data.error.includes('config'), `error must mention config: ${data.error}`)
+  // The guard's detail goes to logs; the client sees only the generic message.
+  // The security property is the leaked config never reaching __DATA__.
+  assert.equal(data.error, 'Internal Server Error', 'guard error must trigger the error fallback')
+  assert.ok(!html.includes('"features"'), 'leaked config must not be embedded in __DATA__')
 })
 
 test('hydrate: config spread does not trigger reference guard but maxDataSize catches it', async () => {
@@ -117,7 +126,7 @@ test('hydrate: config spread does not trigger reference guard but maxDataSize ca
   const app = createApp({
     routes,
     configLoader: async () => {
-      const big: Record<string, unknown> = { theme: 'dark' }
+      const big: AppConfig = { theme: 'dark' }
       for (let i = 0; i < 1000; i++) big[`k${i}`] = 'v'.repeat(100)
       return big
     },
@@ -127,6 +136,7 @@ test('hydrate: config spread does not trigger reference guard but maxDataSize ca
   assert.equal(res.status, 200, 'maxDataSize exceeded degrades to error fallback')
   const html = await res.text()
   const data = extractData(html)
+  // SAFETY: maxDataSize exceeded forces the error fallback, so __DATA__.error is set.
   assert.ok(data.error as string, 'error must be present in __DATA__')
 })
 
@@ -161,11 +171,10 @@ test('hydrate: __DATA__ with multiple </script> occurrences', async () => {
 
 test('hydrate: beforeRender cannot mutate the data object (frozen)', async () => {
   const original = { title: 'safe', count: 1 }
-  let captured: any
   const routes: Route[] = [{
     path: '/', component: Cmp,
     getData: () => original,
-    beforeRender: (d) => { captured = d; d.title = 'mutated' }, // ← would-be BUG: freeze prevents it
+    beforeRender: (d) => { d.title = 'mutated' }, // ← would-be BUG: freeze prevents it
   }]
   const app = createApp({ routes })
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
@@ -239,7 +248,8 @@ test('hydrate: error with no onError produces {error} in __DATA__', async () => 
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
   const data = extractData(html)
-  assert.equal(data.error, 'unhandled', 'default error fallback must be in __DATA__')
+  // Detail goes to logs; client sees the generic message only.
+  assert.equal(data.error, 'Internal Server Error', 'default error fallback must be generic in __DATA__')
 })
 
 // ── 8. Data consistency: same route, same result ───────────────────────
@@ -284,7 +294,11 @@ test('hydrate: secrets in getData end up in __DATA__ (app responsibility)', asyn
 test('hydrate: ssrTemplate warns when __DATA__ exceeds 100KB threshold', () => {
   const warnings: string[] = []
   const origWarn = console.warn
-  console.warn = (...args: unknown[]) => { warnings.push(args.join(' ')) }
+  // Structured warn: (message, fields). Stringify fields — plain join drops
+  // them to [object Object] and the sizeKB assertion below fails.
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(a => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' '))
+  }
   try {
     const bigData = { items: Array.from({ length: 5000 }, (_, i) => ({ id: i, name: 'x'.repeat(50) })) }
     ssrTemplate({ html: '<p>big</p>', data: bigData, cssPath: '/c.css', jsPath: '/j.js', routePath: '/big', dev: true })
@@ -411,7 +425,9 @@ test('hydrate: whitespace in getData values is preserved', async () => {
 // ── 17. Circular reference in getData ──────────────────────────────────
 
 test('hydrate: circular reference in getData produces error fallback', async () => {
-  const circular: Record<string, unknown> = { ok: true }
+  // SAFETY: structurally an AppConfig; the self-reference added below is a deliberate
+  // contract violation to exercise the circular-reference guard.
+  const circular = { ok: true } as AppConfig
   circular.self = circular
   const routes: Route[] = [{ path: '/', component: Cmp, getData: () => circular }]
   const app = createApp({ routes })
@@ -425,12 +441,13 @@ test('hydrate: circular reference in getData produces error fallback', async () 
 // ── 18. getData returning null ─────────────────────────────────────────
 
 test('hydrate: getData returning null serializes to null in __DATA__', async () => {
+  // SAFETY: getData returning null is a deliberate contract violation; JSON.stringify(null) = 'null'.
   const routes: Route[] = [{ path: '/', component: Cmp, getData: () => null as any }]
   const app = createApp({ routes })
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
   const data = extractData(html)
-  // getData returns null → Promise.resolve(null) → data is null → JSON.stringify(null) = 'null'
+  // SAFETY: getData returned null, so __DATA__ parses to null.
   assert.equal(data, null as any, 'null getData must produce null in __DATA__')
 })
 
@@ -444,7 +461,6 @@ test('hydrate: Symbol in getData is dropped by JSON.stringify', async () => {
   const html = await res.text()
   const data = extractData(html)
   assert.equal(data.a, 1)
-  // Symbol keys are not enumerable in JSON.stringify — they're dropped
   const keys = Object.keys(data)
   assert.deepEqual(keys, ['a'], 'Symbol keys must be dropped by JSON.stringify')
 })
@@ -452,7 +468,9 @@ test('hydrate: Symbol in getData is dropped by JSON.stringify', async () => {
 // ── 20. Function in getData ────────────────────────────────────────────
 
 test('hydrate: Function in getData value is dropped by JSON.stringify', async () => {
-  const routes: Route[] = [{ path: '/', component: Cmp, getData: () => ({ a: 1, fn: () => 'hello' as any }) }]
+  // SAFETY: a function value is a deliberate non-JsonValue contract-violation probe;
+  // JSON.stringify drops function-valued keys, which the test asserts below.
+  const routes: Route[] = [{ path: '/', component: Cmp, getData: () => ({ a: 1, fn: (() => 'hello') as never }) }]
   const app = createApp({ routes })
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
@@ -470,6 +488,8 @@ test('hydrate: deeply nested data survives serialization round-trip', async () =
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
   const data = extractData(html)
+  // SAFETY: data.a is a deeply nested object; `as any` lets the test traverse the
+  // untyped nesting without declaring the full shape.
   assert.equal((data.a as any).b.c.d.e.f.g, 'deep')
 })
 
@@ -483,9 +503,12 @@ test('hydrate: large array in getData serializes correctly', async () => {
   const html = await res.text()
   const data = extractData(html)
   assert.equal(Array.isArray(data.items), true)
-  assert.equal((data.items as number[]).length, 10000)
-  assert.equal((data.items as number[])[0], 0)
-  assert.equal((data.items as number[])[9999], 9999)
+  // SAFETY: data.items is the serialized 0..9999 array; `as number[]` types the
+  // untyped __DATA__ value for the length/index assertions.
+  const items = data.items as number[]
+  assert.equal(items.length, 10000)
+  assert.equal(items[0], 0)
+  assert.equal(items[9999], 9999)
 })
 
 // ── 23. getData throwing async ─────────────────────────────────────────
@@ -499,7 +522,7 @@ test('hydrate: async getData throwing is caught by error path', async () => {
   const res = await app.fetch(new Request('http://localhost/', { headers: { 'user-agent': 'Mozilla/5.0' } }))
   const html = await res.text()
   const data = extractData(html)
-  assert.equal(data.error, 'async fail', 'async getData errors must be caught')
+  assert.equal(data.error, 'Internal Server Error', 'async getData errors must be caught and sanitized')
 })
 
 // ── 24. onError returning non-object ───────────────────────────────────
@@ -508,6 +531,8 @@ test('hydrate: onError returning string is still serialized', async () => {
   const routes: Route[] = [{
     path: '/', component: Cmp,
     getData: () => { throw new Error('fail') },
+    // SAFETY: onError returning a non-object is a deliberate contract violation; the
+    // engine still serializes the string into __DATA__.
     onError: () => 'fallback string' as any,
   }]
   const app = createApp({ routes })

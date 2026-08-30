@@ -1,3 +1,4 @@
+import { toError } from './errors.js'
 import type { Logger } from './types.js'
 
 /**
@@ -57,23 +58,14 @@ export interface ConfigLoaderOptions {
   /** Logger for diagnostics. Defaults to console. */
   logger?: Logger
   /**
-   * Circuit breaker cooldown in ms after a config fetch failure.
-   * During cooldown the loader fails fast instead of retrying the fetcher.
-   * (When L2 is populated it serves the last-known-good config regardless.)
-   * Set to 0 to disable (immediate retry on every request). Default: 5000.
+   * Cooldown (ms) after a config fetch failure: fail fast during cooldown,
+   * retry after. 0 disables. Default: 5000.
    */
   circuitBreakerCooldownMs?: number
   /**
-   * App-level freshness TTL in milliseconds.
-   *
-   * When set, the loader serves cached config instantly while fresh (within
-   * TTL). When stale (past TTL), it serves the stale value immediately AND
-   * triggers a non-blocking background refresh from origin. The caller never
-   * waits for the refresh — they get the stale value instantly. The next
-   * load() after the refresh completes gets the fresh value. If the
-   * background refresh fails, the stale value persists.
-   *
-   * Default: undefined (no TTL, cache is always fresh until reset()).
+   * App-level freshness TTL in milliseconds. Past TTL the stale value is
+   * served immediately and refreshed in the background; the caller never
+   * waits. Default: no TTL.
    */
   configTtl?: number
 }
@@ -84,9 +76,20 @@ interface WorkerCacheStorage extends CacheStorage {
   default: Cache
 }
 
-// caches exists in ServiceWorker envs; caches.default is Workers-only
-function hasCacheApi(): boolean {
-  return typeof caches !== 'undefined' && 'default' in caches
+/**
+ * Returns the Workers default Cache, or null when caches.default does not
+ * exist (Node.js, plain ServiceWorker global). Probing via globalThis avoids a
+ * ReferenceError on runtimes without the global at all.
+ */
+function getWorkerCache(): Cache | null {
+  // SAFETY: runtimes without a caches global must still reach the null
+  // branch — the optional-property view of globalThis is only a runtime probe.
+  const storage = (globalThis as { caches?: CacheStorage }).caches
+  if (storage === undefined) return null
+  if (!('default' in storage)) return null
+  // SAFETY: the `default` member exists only on the Workers-extended CacheStorage;
+  // the check above confirms this runtime is Cloudflare Workers, where it is a Cache.
+  return (storage as WorkerCacheStorage).default
 }
 
 export function createConfigLoader<T>(
@@ -104,21 +107,37 @@ export function createConfigLoader<T>(
   let pending: Promise<T> | null = null
   let cachedAt = 0
 
-  const COOLDOWN_MS = cooldownMs
   let failureCount = 0
   let lastFailureTime = 0
+  let generation = 0 // incremented on reset() to invalidate in-flight IIFEs
 
   const freshnessTtl = options?.configTtl
 
   async function loadFromCacheApi(): Promise<T | null> {
-    if (!hasCacheApi()) return null
-    const res = await (caches as WorkerCacheStorage).default.match(cacheKey)
-    if (!res) return null
-    return res.json() as Promise<T>
+    const cache = getWorkerCache()
+    if (cache === null) return null
+    let res: Response | undefined
+    try {
+      res = await cache.match(cacheKey)
+      if (!res) return null
+      // SAFETY: T is the app's own config type. L2 bytes were written by
+      // storeInCacheApi from the same T, and unreadable entries are caught
+      // below and treated as absent.
+      return (await res.json()) as T
+    } catch (err) {
+      // Corrupt entry (truncated write, schema change, manual tampering):
+      // treat as absent so load falls through to the fetcher instead of
+      // tripping the breaker on the same bad bytes until TTL expiry.
+      logger.warn('[x15/engine] config: L2 cache entry unreadable — ignoring', {
+        error: toError(err),
+      })
+      return null
+    }
   }
 
   async function storeInCacheApi(config: T): Promise<void> {
-    if (!hasCacheApi()) return
+    const cache = getWorkerCache()
+    if (cache === null) return
 
     // Warn when config approaches Workers Cache API 4MB limit
     const json = JSON.stringify(config)
@@ -126,7 +145,7 @@ export function createConfigLoader<T>(
     const sizeMB = (sizeBytes / 1024 / 1024).toFixed(2)
     if (sizeBytes > 3_000_000) {
       logger.warn(
-        'config: size exceeds 3MB — Cache API (L2) may reject entries >4MB',
+        '[x15/engine] config: size exceeds 3MB — Cache API (L2) may reject entries >4MB',
         { sizeMB: Number(sizeMB) }
       )
     }
@@ -137,7 +156,7 @@ export function createConfigLoader<T>(
         'Cache-Control': 'max-age=' + ttl,
       },
     })
-    await (caches as WorkerCacheStorage).default.put(cacheKey, res)
+    await cache.put(cacheKey, res)
   }
 
   // Circuit breaker: fail fast during cooldown, then retry after it expires.
@@ -148,12 +167,12 @@ export function createConfigLoader<T>(
   async function checkCircuitBreaker(): Promise<null> {
     if (failureCount === 0) return null
     const elapsed = Date.now() - lastFailureTime
-    if (elapsed >= COOLDOWN_MS) {
+    if (elapsed >= cooldownMs) {
       failureCount = 0
       return null
     }
     throw new Error(
-      `config: fetcher is in cooldown (${Math.round((COOLDOWN_MS - elapsed) / 1000)}s remaining) ` +
+      `config: fetcher is in cooldown (${Math.round((cooldownMs - elapsed) / 1000)}s remaining) ` +
       `after ${failureCount} failure(s)`
     )
   }
@@ -196,6 +215,18 @@ export function createConfigLoader<T>(
     )
   }
 
+  // Clear the in-flight slot once it settles so the next load proceeds (and
+  // rechecks cache/breaker) instead of deduping onto a settled promise.
+  // Guarded by generation: a reset() invalidates any in-flight IIFEs so they
+  // don't clobber a pending slot belonging to the current generation.
+  function clearPendingOnSettle(myGen: number): void {
+    // Only called immediately after `pending` is assigned.
+    pending?.then(
+      () => { if (myGen === generation) pending = null },
+      () => { if (myGen === generation) pending = null },
+    )
+  }
+
   // Background refresh: fetch from origin without blocking the caller.
   // Used by stale-while-revalidate when configTtl is set and the L1 cache
   // is stale. Skips L2 (it holds the same stale value). Respects the circuit
@@ -203,22 +234,27 @@ export function createConfigLoader<T>(
   // breaker failure but the stale L1 value persists.
   function refreshInBackground(): void {
     if (pending !== null) return // already fetching or refreshing
+    const myGen = generation
     pending = (async () => {
       await checkCircuitBreaker()
       try {
         const config = await fetchFromOrigin()
         checkSize(config)
-        storeInCacheApi(config).catch((err) => logger.warn('config: L2 cache write failed', { error: err }))
-        cached = config
-        cachedAt = Date.now()
+        storeInCacheApi(config).catch((err) => logger.warn('[x15/engine] config: L2 cache write failed', { error: toError(err) }))
+        if (myGen === generation) {
+          cached = config
+          cachedAt = Date.now()
+        }
         return config
       } catch (err) {
-        failureCount++
-        lastFailureTime = Date.now()
+        if (myGen === generation) {
+          failureCount++
+          lastFailureTime = Date.now()
+        }
         throw err
       }
     })()
-    pending.then(() => { pending = null }, () => { pending = null })
+    clearPendingOnSettle(myGen)
   }
 
   function load(): Promise<T> {
@@ -231,17 +267,17 @@ export function createConfigLoader<T>(
     }
     if (pending !== null) return pending
 
+    const myGen = generation
     pending = (async () => {
-      // Fail fast during cooldown (cold-start outage, L2 empty). When L2 is
-      // populated it short-circuits below before the fetcher runs.
       await checkCircuitBreaker()
 
       try {
-        // L2: Cache API (survives isolate restart on Workers)
         const fromCache = await loadFromCacheApi()
         if (fromCache !== null) {
-          cached = fromCache
-          cachedAt = Date.now()
+          if (myGen === generation) {
+            cached = fromCache
+            cachedAt = Date.now()
+          }
           return fromCache
         }
 
@@ -249,34 +285,37 @@ export function createConfigLoader<T>(
 
         checkSize(config)
 
-        // Store in L2 (Cache API) — fire and forget, but surface failures
-        storeInCacheApi(config).catch((err) => logger.warn('config: L2 cache write failed', { error: err }))
+        storeInCacheApi(config).catch((err) => logger.warn('[x15/engine] config: L2 cache write failed', { error: toError(err) }))
 
-        cached = config
-        cachedAt = Date.now()
+        if (myGen === generation) {
+          cached = config
+          cachedAt = Date.now()
+        }
         return config
       } catch (err) {
-        // Record the failure so the breaker fails fast on the next request
-        // during cooldown. Last-known-good serving during outages is handled
-        // by the L2 short-circuit above, not here.
-        failureCount++
-        lastFailureTime = Date.now()
+        // Record the failure for breaker cooldown — L2 last-known-good
+        // serving is handled by the short-circuit above.
+        if (myGen === generation) {
+          failureCount++
+          lastFailureTime = Date.now()
+        }
         throw err
       }
     })()
 
-    // Clear the in-flight slot once it settles so the next load proceeds (and
-    // rechecks cache/breaker) instead of deduping onto a settled promise. Done
-    // in one place rather than at every return/throw inside the IIFE.
-    pending.then(() => { pending = null }, () => { pending = null })
+    clearPendingOnSettle(myGen)
     return pending
   }
 
   function reset(): void {
     // Clears L1 only. L2 (Cache API) expires via TTL or is overwritten on next fetch.
+    // Increment generation to invalidate any in-flight IIFEs: their .then()
+    // handlers won't clobber a new pending slot, and they won't write stale
+    // config into cached after reset has cleared it.
     cached = null
     pending = null
     cachedAt = 0
+    generation++
   }
 
   return { load, reset }

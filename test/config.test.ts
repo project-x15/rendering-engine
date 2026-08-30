@@ -63,14 +63,11 @@ test('configLoader: L2 (Cache API) survives isolate restart', async () => {
     let calls = 0
     const loader = createConfigLoader(async () => { calls++; return { theme: 'dark' } })
 
-    // First load — fetches and populates L1 + L2
     await loader.load()
     assert.equal(calls, 1)
 
-    // Simulate isolate restart: clear L1 only
     loader.reset()
 
-    // Second load — L1 is empty, but L2 (Cache API) has the value
     const config = await loader.load()
     assert.equal(calls, 1, 'should use L2 cache, not refetch')
     assert.deepEqual(config, { theme: 'dark' })
@@ -81,6 +78,8 @@ test('configLoader: L2 (Cache API) survives isolate restart', async () => {
 
 test('configLoader: without Cache API, reset forces refetch', async () => {
   // Ensure no leaked caches from previous tests
+  // SAFETY: globalThis.caches is the standard Cache API (Workers/Node 18+);
+  // deleting it simulates an environment without L2 persistence.
   delete (globalThis as any).caches
 
   let calls = 0
@@ -95,14 +94,16 @@ test('configLoader: L2 store failure is swallowed (covers .catch arrow)', async 
   const mock = mockCacheApi()
   // Override put to reject — storeInCacheApi throws, the fire-and-forget .catch
   // must swallow it so load() still resolves with the fetched config.
-  ;(globalThis as any).caches.default.put = () => Promise.reject(new Error('cache write failed'))
+  // SAFETY: caches.default.put is the Cache API write method; overriding it
+  // to reject simulates a failing L2 store.
+  const caches = (globalThis as any).caches
+  caches.default.put = () => Promise.reject(new Error('cache write failed'))
   try {
     let calls = 0
     const loader = createConfigLoader(async () => { calls++; return { theme: 'dark' } })
     const config = await loader.load()
     assert.deepEqual(config, { theme: 'dark' })
     assert.equal(calls, 1, 'fetcher ran despite cache write failure')
-    // L1 still populated — second load must not refetch
     await loader.load()
     assert.equal(calls, 1)
   } finally {
@@ -123,6 +124,8 @@ test('configLoader: L2 store failure is swallowed (covers .catch arrow)', async 
 // ── configTtl — stale-while-revalidate ─────────────────────────────
 
 test('configTtl: serves cached within TTL (no refetch)', async () => {
+  // SAFETY: globalThis.caches is the standard Cache API (Workers/Node 18+);
+  // deleting it simulates an environment without L2 persistence.
   delete (globalThis as any).caches
   let calls = 0
   const loader = createConfigLoader(async () => { calls++; return { v: calls } }, {
@@ -134,6 +137,8 @@ test('configTtl: serves cached within TTL (no refetch)', async () => {
 })
 
 test('configTtl: serves stale + background refetches after TTL expires', async () => {
+  // SAFETY: globalThis.caches is the standard Cache API (Workers/Node 18+);
+  // deleting it simulates an environment without L2 persistence.
   delete (globalThis as any).caches
   let calls = 0
   const loader = createConfigLoader(async () => { calls++; return { v: calls } }, {
@@ -143,14 +148,11 @@ test('configTtl: serves stale + background refetches after TTL expires', async (
   assert.equal(first.v, 1)
   assert.equal(calls, 1)
 
-  // Wait for TTL to expire
   await new Promise((r) => setTimeout(r, 150))
 
-  // Stale: serves old value immediately, triggers background refetch
   const stale = await loader.load()
   assert.equal(stale.v, 1, 'must serve stale value immediately')
 
-  // Wait for background refetch to complete
   await new Promise((r) => setTimeout(r, 50))
 
   // Cache was refreshed ~50ms ago, TTL is 100ms — still fresh, no new refetch
@@ -160,6 +162,8 @@ test('configTtl: serves stale + background refetches after TTL expires', async (
 })
 
 test('configTtl: background refetch failure keeps stale value', async () => {
+  // SAFETY: globalThis.caches is the standard Cache API (Workers/Node 18+);
+  // deleting it simulates an environment without L2 persistence.
   delete (globalThis as any).caches
   let calls = 0
   let broken = false
@@ -186,6 +190,8 @@ test('configTtl: background refetch failure keeps stale value', async () => {
 })
 
 test('configTtl: undefined (default) never triggers background refetch', async () => {
+  // SAFETY: globalThis.caches is the standard Cache API (Workers/Node 18+);
+  // deleting it simulates an environment without L2 persistence.
   delete (globalThis as any).caches
   let calls = 0
   const loader = createConfigLoader(async () => { calls++; return { v: calls } })
@@ -196,18 +202,19 @@ test('configTtl: undefined (default) never triggers background refetch', async (
 })
 
 test('configTtl: background refetch dedups (single fetch for concurrent stale reads)', async () => {
+  // SAFETY: globalThis.caches is the standard Cache API (Workers/Node 18+);
+  // deleting it simulates an environment without L2 persistence.
   delete (globalThis as any).caches
   let calls = 0
   const loader = createConfigLoader(async () => {
     calls++
-    return new Promise((resolve) => setTimeout(() => resolve({ v: calls }), 20))
+    return new Promise<{ v: number }>((resolve) => setTimeout(() => resolve({ v: calls }), 20))
   }, { configTtl: 30 })
 
   await loader.load()
   await new Promise((r) => setTimeout(r, 50))
 
-  // Two concurrent stale reads — both serve stale, single background refetch
-  const [a, b] = await Promise.all([loader.load(), loader.load()]) as [{ v: number }, { v: number }]
+  const [a, b] = await Promise.all([loader.load(), loader.load()])
   assert.equal(a.v, 1)
   assert.equal(b.v, 1)
 
@@ -216,6 +223,8 @@ test('configTtl: background refetch dedups (single fetch for concurrent stale re
 })
 
 test('breaker: fail-fast during cooldown when L2 empty (no refetch)', async () => {
+  // SAFETY: globalThis.caches is the standard Cache API (Workers/Node 18+);
+  // deleting it simulates an environment without L2 persistence.
   delete (globalThis as any).caches
   let calls = 0
   const loader = createConfigLoader(async () => { calls++; throw new Error('down') }, {
@@ -228,6 +237,8 @@ test('breaker: fail-fast during cooldown when L2 empty (no refetch)', async () =
 })
 
 test('breaker: retries origin after cooldown expires (L2 empty)', async () => {
+  // SAFETY: globalThis.caches is the standard Cache API (Workers/Node 18+);
+  // deleting it simulates an environment without L2 persistence.
   delete (globalThis as any).caches
   let calls = 0
   let broken = true
@@ -238,7 +249,7 @@ test('breaker: retries origin after cooldown expires (L2 empty)', async () => {
   }, { circuitBreakerCooldownMs: 40 })
   await assert.rejects(() => loader.load(), { message: 'down' }) // calls=1
   await assert.rejects(() => loader.load(), /in cooldown/)    // calls=1
-  await new Promise((r) => setTimeout(r, 50))                 // cooldown expires
+  await new Promise((r) => setTimeout(r, 50))
   broken = false
   const cfg = await loader.load()
   assert.equal(calls, 2, 'after cooldown, fetcher must retry')

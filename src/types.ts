@@ -1,7 +1,35 @@
 import type { ComponentType } from 'preact'
 import type { Context, Hono, MiddlewareHandler } from 'hono'
 
-// ─── Logger ──────────────────────────────────────────────────
+/**
+ * JSON-serializable value. The engine's data contracts (SSR __DATA__, global
+ * config, env, page data) are serialized with JSON.stringify, so the value
+ * types below state exactly what can survive that boundary. Object recursion
+ * goes through the JsonObject interface — alias indirection keeps TS from
+ * blowing up on Partial/ComponentType instantiation depth.
+ */
+export interface JsonObject {
+  [key: string]: JsonValue
+}
+
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | JsonValue[]
+  | JsonObject
+
+/** Key/value config produced by configLoader and exposed via ctx.config. */
+export type AppConfig = Record<string, JsonValue>
+
+/**
+ * Field values the engine passes to log calls: scalar metadata or an Error on
+ * the `error` key. Not restricted to JSON because Error instances are logged
+ * directly (the logger decides how to serialize them).
+ */
+export type LogFieldValue = string | number | boolean | null | Error
+export type LogFields = { readonly [key: string]: LogFieldValue }
 
 /**
  * Structured logger interface. The message is a short human-readable label
@@ -14,12 +42,10 @@ import type { Context, Hono, MiddlewareHandler } from 'hono'
  * a custom logger that serializes to JSON or your log pipeline's format.
  */
 export interface Logger {
-  info: (message: string, fields?: Record<string, unknown>) => void
-  warn: (message: string, fields?: Record<string, unknown>) => void
-  error: (message: string, fields?: Record<string, unknown>) => void
+  info: (message: string, fields?: LogFields) => void
+  warn: (message: string, fields?: LogFields) => void
+  error: (message: string, fields?: LogFields) => void
 }
-
-// ─── Render mode ──────────────────────────────────────────────
 
 export type Mode = 'ssr' | 'csr'
 
@@ -31,37 +57,32 @@ export type Mode = 'ssr' | 'csr'
  */
 export type RenderMode = 'auto' | 'ssr' | 'csr'
 
-// ─── Routes ───────────────────────────────────────────────────
+/** Default page-data contract: JSON-serializable key/value state. */
+export type PageData = { [key: string]: JsonValue }
 
-export interface Route<TState = Record<string, unknown>> {
+export interface Route<TState = PageData> {
   path: string
   /**
-   * Preact component that renders the page. Receives the data from getData
-   * as props: `{ data: Partial<TState> }`. This is the only data-passing
-   * mechanism during SSR — the component receives data directly, not via
-   * side effects or module-level state. This is safe under concurrent
-   * requests because each request's data is in its own props closure.
+   * Data from getData arrives as props (`{ data: Partial<TState> }`) — safe
+   * under concurrent requests because each request's data lives in its own
+   * props closure.
    */
   component: ComponentType<{ data: Partial<TState> }>
   /**
-   * Fetch page-specific data for this route.
-   *
-   * Return ONLY the data this page needs to render. The return value is
-   * serialized into SSR `__DATA__` and sent to the client. Large payloads
-   * bloat every SSR response.
-   *
-   * Global config (theme, features, catalog) is available on `ctx.config`
-   * but is NOT automatically inlined. If you need a config value on the
-   * client, pluck it explicitly:
+   * Return ONLY the data this page needs to render — the value is inlined
+   * into SSR __DATA__, so large payloads bloat every SSR response. Config is
+   * NOT inlined: pluck keys explicitly, e.g.
    *
    *   getData: (ctx) => ({ theme: ctx.config.theme })
    *
-   * Do NOT return the full ctx.config — that embeds megabytes into HTML.
-   * See `config` on RequestContext for details.
+   * Never return the full ctx.config — that embeds megabytes into HTML.
    */
   getData?: (ctx: RequestContext) => Promise<Partial<TState>> | Partial<TState>
   /**
-   * Side-effect hook fired before the component renders (analytics, tracking).
+   * Side-effect hook fired whenever route data is served: on SSR page
+   * responses (before the component renders) and on /api/data responses
+   * (the TV client's only data path). Analytics hooks therefore fire once
+   * per served payload in both modes.
    *
    * Fire-and-forget: the engine does NOT await the return value. A sync throw or
    * a rejected promise is logged and isolated — it never breaks the render or
@@ -86,32 +107,26 @@ export interface Route<TState = Record<string, unknown>> {
   onError?: (err: Error) => Partial<TState>
   /**
    * Optional validator for extracted route params.
-   * Called after params are decoded. Return false to treat the route as
-   * no-match (falls through to next route).
+   * Called after params are decoded. Return false to reject the request as
+   * 404 (createApp handlers) / fall through to the next route (matchRoute).
    *
    *   validateParams: (p) => /^\d+$/.test(p.id)
    */
   validateParams?: (params: Record<string, string>) => boolean
 }
 
-// ─── Request context ──────────────────────────────────────────
-
 export interface RequestContext {
   params: Record<string, string>
   request: Request
   mode: Mode
   /** App-specific environment (API keys, URLs, feature flags) */
-  env: Record<string, unknown>
+  env: Record<string, JsonValue>
   /**
-   * Cached global config from configLoader (theme, features, etc.).
-   *
-   * Available in getData/beforeRender/onError. NOT automatically inlined
-   * into SSR __DATA__. Pluck only what the page needs — see getData docs.
+   * Cached global config from configLoader. Not inlined into SSR __DATA__ —
+   * pluck only what the page needs (see getData).
    */
-  config: Record<string, unknown>
+  config: AppConfig
 }
-
-// ─── Engine options ───────────────────────────────────────────
 
 export interface AppOptions {
   routes: Route[]
@@ -135,51 +150,34 @@ export interface AppOptions {
   /** Render mode override. Default: 'auto' (per-request detection). */
   renderMode?: RenderMode
   /** Resolve app-specific env from the request (API keys, headers, etc.) */
-  getEnv?: (c: Context) => Record<string, unknown>
+  getEnv?: (c: Context) => Record<string, JsonValue>
   /**
    * Global config fetcher. Result is cached and passed to every getData via ctx.config.
    * Receives an optional AbortSignal — use it to cancel long-running fetches when
    * configTimeout fires. If ignored, the engine still rejects via race, but the
    * underlying request keeps running.
    */
-  configLoader?: (signal?: AbortSignal) => Promise<Record<string, unknown>>
+  configLoader?: (signal?: AbortSignal) => Promise<AppConfig>
   /**
    * Optional selector to filter which config keys /api/config exposes to TV clients.
    * `ctx.config` in getData still gets the full config (unchanged).
    * Only the /api/config endpoint uses the selector.
    * No selector → returns full config (backward compat).
    */
-  configSelector?: (config: Record<string, unknown>) => Record<string, unknown>
-  /**
-   * Hard cap on config size in bytes.
-   * If fetched config exceeds this, load() rejects with a size error.
-   * App degrades to {} config gracefully (existing path).
-   * Default: no limit.
-   */
+  configSelector?: (config: AppConfig) => AppConfig
+  /** Hard cap on config size in bytes; load() rejects when exceeded. Default: no limit. */
   maxConfigSize?: number
-  /**
-   * Timeout in ms for the config fetcher.
-   * If Contentful is slow, fail fast. Next request retries.
-   * Default: no timeout.
-   */
+  /** Timeout in ms for the config fetcher; next request retries. Default: no timeout. */
   configTimeout?: number
   /**
-   * Circuit breaker cooldown in ms after a config fetch failure.
-   * During cooldown, stale L2 cache is served if available.
-   * Set to 0 to disable (immediate retry on every request).
-   * Default: 5000 (5 seconds).
+   * Cooldown (ms) after a config fetch failure: fail fast during cooldown,
+   * retry after. 0 disables. Default: 5000.
    */
   circuitBreakerCooldownMs?: number
   /**
-   * App-level freshness TTL for config cache, in milliseconds.
-   *
-   * When set, cached config is served instantly while fresh (within TTL).
-   * When stale (past TTL), the stale value is served immediately and a
-   * non-blocking background refresh fetches a new value from origin. The
-   * next request after the refresh completes gets the fresh value.
-   *
-   * Default: undefined (no TTL, config cached until isolate restart or
-   * manual reset()).
+   * App-level freshness TTL (ms) for config cache. Past TTL the stale value
+   * is served immediately and refreshed in the background. Default: no TTL
+   * (cached until isolate restart or reset()).
    */
   configTtl?: number
   /**
@@ -219,8 +217,6 @@ export interface AppOptions {
   securityHeaders?: false | Record<string, string>
 }
 
-// ─── HTML template options ────────────────────────────────────
-
 export interface SsrTemplateOpts {
   html: string
   data: unknown
@@ -236,19 +232,15 @@ export interface SsrTemplateOpts {
    * Set by the engine automatically.
    */
   ssrDataUrl?: string
-  /**
-   * Max allowed __DATA__ size in bytes.
-   * - When exceeded: logs a warning if `dev` is true, throws if `maxDataSize`
-   *   is also exceeded.
-   * Omit for unlimited.
-   */
+  /** Max __DATA__ size in bytes; throws when exceeded. Omit for unlimited. */
   maxDataSize?: number
-  /**
-   * Development mode. When true, the engine warns on large `__DATA__` payloads
-   * (over 100KB). This replaces a `process.env.NODE_ENV` check so the engine
-   * stays environment-agnostic. Default: false (no warning).
-   */
+  /** Warn on large __DATA__ (over 100KB). Default: false. */
   dev?: boolean
+  /**
+   * Logger for the dev __DATA__ warning. Defaults to console when omitted
+   * (the package-wide default); the engine passes its injected logger through.
+   */
+  logger?: Logger
 }
 
 export interface CsrShellOpts {
@@ -258,12 +250,8 @@ export interface CsrShellOpts {
   headContent?: string
 }
 
-// ─── Hono app types ──────────────────────────────────────────
-
 export type AppEnv = { Variables: { requestId: string } }
 export type HonoApp = Hono<AppEnv>
-
-// ─── Route matching ───────────────────────────────────────────
 
 export interface MatchedRoute {
   route: Route

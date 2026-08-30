@@ -63,8 +63,8 @@ RequestContext:
   params    Record<string, string>
   request   Request
   mode      'ssr' | 'csr'
-  env       Record<string, unknown>
-  config    Record<string, unknown> (cached global config)
+  env       Record<string, JsonValue>
+  config    AppConfig = Record<string, JsonValue> (cached global config)
 
 createConfigLoader(fetcher, options?) -> { load, reset }
   options.cacheKey?              string (L2 Cache API key; default 'https://x15-engine/config')
@@ -83,7 +83,10 @@ csrShell(opts) -> HTML string
 1. Mode detection: detectMode(req) checks query param, cookie, client hint, User-Agent
 2. If CSR (TV): return csrShell (empty #app div + TV JS/CSS links)
 3. If SSR (web): call route.getData(ctx), pass result as { data } props to component, renderToString, wrap in ssrTemplate
-4. SSR errors: route.onError provides fallback data, component re-renders with { data: errorData } props
+4. SSR errors: route.onError provides fallback data, component re-renders with { data: errorData } props.
+   Without onError: { error: 'Internal Server Error' }. Raw err.message never reaches clients
+   (SSR __DATA__, /api/data, /api/config) — detail goes to structured logs keyed by requestId.
+   onError output is app-authored and passed through unsanitized.
 5. /api/data/*: matches route, calls getData with mode='csr', returns JSON
 6. /api/config: returns cached global config as JSON (only if configLoader provided)
 7. Static assets: served if serveStatic option provided (skipped on Workers)

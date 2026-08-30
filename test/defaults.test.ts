@@ -116,5 +116,6 @@ test('defaults: error with no onError and no beforeRender → {error} fallback',
   )
   const html = await res.text()
   assert.equal(res.status, 200) // SSR error fallback still returns HTML
-  assert.deepEqual(extractData(html), { error: 'boom' })
+  // Detail goes to logs; client sees the generic message only.
+  assert.deepEqual(extractData(html), { error: 'Internal Server Error' })
 })
