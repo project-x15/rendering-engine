@@ -6,7 +6,7 @@ import { ssrTemplate, csrShell } from './html.js'
 import { createConfigLoader, type ConfigLoader } from './config.js'
 import { registerRequestId, registerStaticAssets, registerTvShell } from './builders.js'
 import { toError } from './errors.js'
-import type { AppConfig, AppOptions, AppEnv, HonoApp, JsonValue, Logger, Mode, PageData, Route, RequestContext } from './types.js'
+import type { AppConfig, AppOptions, AppEnv, HonoApp, JsonValue, Logger, Mode, PageData, Route, RequestContext, RuntimeBindings } from './types.js'
 import type { Context } from 'hono'
 
 // Client-facing message for internal errors. Error detail (upstream messages,
@@ -49,13 +49,15 @@ export function createApp(options: AppOptions): HonoApp {
   // legitimate large page data. Set to Infinity to disable.
   const maxDataSize = options.maxDataSize ?? 524_288
 
-  // Config loader with cache (persists across requests on same isolate/process)
+  // Config loader with cache (persists across requests on same isolate/process).
+  // L2 is resolved per request from c.env, so Durable Object bindings work.
   const config: ConfigLoader<AppConfig> | null = options.configLoader
     ? createConfigLoader(options.configLoader, {
         maxConfigSize: options.maxConfigSize,
         configTimeout: options.configTimeout,
         circuitBreakerCooldownMs: options.circuitBreakerCooldownMs,
         configTtl: options.configTtl,
+        storeResolver: options.configStore,
         logger,
       })
     : null
@@ -64,14 +66,23 @@ export function createApp(options: AppOptions): HonoApp {
     return options.getEnv ? options.getEnv(c) : {}
   }
 
+  // Hono types c.env as unknown until the app declares its Bindings generic.
+  // The engine never reads bindings: it only hands them to the app's
+  // configStore resolver, so passing the opaque value through is the contract.
+  function resolveBindings(c: Context): RuntimeBindings {
+    // SAFETY: c.env holds the runtime's per-request bindings on Workers and is
+    // undefined elsewhere. Nothing in the engine dereferences it.
+    return (c.env ?? {}) as RuntimeBindings
+  }
+
   // Load config with graceful degradation: a failed load must not take down
   // the request, but it also must not be hidden. Degrade to an empty config
   // and log the failure with context (per Logging Rules) so the missing
   // config is observable in production instead of silently swallowed.
-  async function loadConfig(rid: string, phase: string): Promise<AppConfig> {
+  async function loadConfig(c: Context, rid: string, phase: string): Promise<AppConfig> {
     if (!config) return {}
     try {
-      return await config.load()
+      return await config.load(resolveBindings(c))
     } catch (err) {
       logger.warn('[x15/engine] config: load failed', { requestId: rid, phase, error: toError(err) })
       return {}
@@ -136,7 +147,7 @@ export function createApp(options: AppOptions): HonoApp {
       const start = performance.now()
       const rid = c.get('requestId')
       try {
-        const cfg = await config.load()
+        const cfg = await config.load(resolveBindings(c))
         logger.info('[x15/engine] /api/config served', { requestId: rid, durationMs: performance.now() - start })
         // Apply configSelector if provided — TV clients get trimmed payload.
         // Plain Response return: c.json()'s JSONStringify<T> mapping over the
@@ -190,7 +201,7 @@ export function createApp(options: AppOptions): HonoApp {
         }
 
         const env = resolveEnv(c)
-        const cfg = await loadConfig(rid, 'serving data without config')
+        const cfg = await loadConfig(c, rid, 'serving data without config')
         const ctx: RequestContext = {
           params,
           request: c.req.raw,
@@ -253,7 +264,7 @@ export function createApp(options: AppOptions): HonoApp {
       }
 
       const start = performance.now()
-      const cfg = await loadConfig(rid, 'rendering without config')
+      const cfg = await loadConfig(c, rid, 'rendering without config')
 
       try {
         const params = c.req.param() ?? {}

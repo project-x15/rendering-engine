@@ -3,6 +3,9 @@ import { matchRoute } from '../../src/router.js'
 import type { AppConfig, Mode } from '../../src/types.js'
 import { ROUTES } from './routes.js'
 
+/** The config shape makeFetcher produces, so the store's contents are typed. */
+export type StoredConfig = { theme: string; version: number }
+
 // ── Reference model (independent of the code under test) ───────────────
 // Mirrors the engine's config cache state machine so we can predict, for
 // each op, exactly what the response should be — without trusting the app.
@@ -12,16 +15,39 @@ export interface Sim {
   cachedVersion: number // version captured at last successful load
   failNext: boolean     // next fetch must throw (then consume)
   beforeRenderCalls: number
+  // L2 (ConfigStore). Survives reset: that is the whole point of a store.
+  // hasStore is false for every pre-store trace, which keeps the Cache API
+  // no-op behavior those goldens were recorded against.
+  hasStore: boolean
+  storeValue: StoredConfig | null  // what the store holds, null = empty
+  storePuts: number             // successful writes to the store
+  storeReadFail: boolean        // next store read throws (then consume)
+  storeWriteFail: boolean       // next store write throws (then consume)
 }
 
 export function freshSim(): Sim {
-  return { fetchCount: 0, loaded: false, cachedVersion: 0, failNext: false, beforeRenderCalls: 0 }
+  return {
+    fetchCount: 0, loaded: false, cachedVersion: 0, failNext: false, beforeRenderCalls: 0,
+    hasStore: false, storeValue: null, storePuts: 0, storeReadFail: false, storeWriteFail: false,
+  }
 }
 
 // Predict the config a config-touching op will observe (and advance the model).
 export function predictConfig(sim: Sim): { ok: true; cfg: AppConfig } | { ok: false; err: string } {
   if (sim.loaded) return { ok: true, cfg: { theme: 'dark', version: sim.cachedVersion } }
-  // L1 empty — must fetch
+
+  // L1 empty, L2 populated: the store answers and the fetcher is never called.
+  // A throwing store read is a miss, so the read must be attempted (and the
+  // flag consumed) before this branch can fire.
+  const readFails = sim.storeReadFail
+  sim.storeReadFail = false
+  if (sim.hasStore && sim.storeValue !== null && !readFails) {
+    sim.loaded = true
+    sim.cachedVersion = sim.storeValue.version
+    return { ok: true, cfg: sim.storeValue }
+  }
+
+  // L2 empty or unreadable — must fetch
   sim.fetchCount++
   if (sim.failNext) {
     sim.failNext = false
@@ -30,16 +56,25 @@ export function predictConfig(sim: Sim): { ok: true; cfg: AppConfig } | { ok: fa
   }
   sim.loaded = true
   sim.cachedVersion = sim.fetchCount
-  return { ok: true, cfg: { theme: 'dark', version: sim.fetchCount } }
+  const cfg: StoredConfig = { theme: 'dark', version: sim.fetchCount }
+  // Writes are fire-and-forget: a failing write leaves the previous value in
+  // place and never fails the request.
+  const writeFails = sim.storeWriteFail
+  sim.storeWriteFail = false
+  if (writeFails || !sim.hasStore) return { ok: true, cfg }
+  sim.storeValue = cfg
+  sim.storePuts++
+  return { ok: true, cfg }
 }
 
 export function applyReset(sim: Sim): void {
   // True isolate restart: L1 is cleared (new in-memory state), the fetcher
-  // closure is recreated (counter → 0), and all transient flags reset. L2
-  // (Cache API) is unavailable in the Node.js test environment, so nothing
-  // persists across the restart. The model must mirror this exactly — a partial
-  // reset (clearing only loaded/cachedVersion) is what caused the model/engine
-  // divergence: the model predicted a refetch while the real engine served L1.
+  // closure is recreated (counter → 0), and all transient flags reset.
+  //
+  // L2 is the exception. A ConfigStore lives outside the isolate, so it keeps
+  // its value and its write count across the restart — that persistence is the
+  // only reason to configure one. Injection flags live on the store too, so
+  // they survive as well.
   sim.fetchCount = 0
   sim.loaded = false
   sim.cachedVersion = 0

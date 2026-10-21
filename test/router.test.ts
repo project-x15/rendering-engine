@@ -66,6 +66,19 @@ test('matchRoute: valid percent-encoding decodes params', () => {
   assert.equal(m!.params.id, 'hello world')
 })
 
+test('matchRoute: cached pattern is invalidated when route.path changes', () => {
+  const route: Route = { path: '/old/:id', component: () => null }
+  const routes: Route[] = [route]
+  assert.ok(matchRoute(routes, '/old/1'))
+
+  route.path = '/new/:slug'
+
+  assert.equal(matchRoute(routes, '/old/1'), null)
+  const m = matchRoute(routes, '/new/abc')
+  assert.ok(m)
+  assert.equal(m!.params.slug, 'abc')
+})
+
 // ── validateParams ──────────────────────────────────────────────────────
 
 test('matchRoute: validateParams returning true matches the route', () => {

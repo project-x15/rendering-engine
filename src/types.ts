@@ -24,6 +24,38 @@ export type JsonValue =
 export type AppConfig = Record<string, JsonValue>
 
 /**
+ * Durable backing store for the config loader's L2 layer. `key` is the
+ * loader's cacheKey. `get` returns null on a miss; `put` overwrites.
+ *
+ * L1 (in-memory) sits in front of this, so a store call happens at most once
+ * per isolate until reset() or a restart.
+ */
+export interface ConfigStore {
+  get: (key: string) => Promise<AppConfig | null>
+  put: (key: string, value: AppConfig) => Promise<void>
+}
+
+/**
+ * Per-request runtime bindings: Workers `env`, exposed by Hono as `c.env`.
+ * Opaque to the engine, which never dereferences it. Only the app's
+ * configStore resolver reads bindings out of it, casting to its own env shape.
+ */
+export interface RuntimeBindings {
+  readonly [binding: string]: RuntimeBindingValue
+}
+
+/** A Workers binding: namespace object, service, secret string, or var. */
+export type RuntimeBindingValue = JsonValue | BindingNamespace
+
+/** Opaque binding object (Durable Object namespace, KV, D1, service). */
+export interface BindingNamespace {
+  readonly [member: string]: JsonValue | BindingNamespace | BindingMethod
+}
+
+/** Callable member on a binding object. */
+export type BindingMethod = (...args: never[]) => JsonValue | BindingNamespace | undefined
+
+/**
  * Field values the engine passes to log calls: scalar metadata or an Error on
  * the `error` key. Not restricted to JSON because Error instances are logged
  * directly (the logger decides how to serialize them).
@@ -165,6 +197,15 @@ export interface AppOptions {
    * No selector → returns full config (backward compat).
    */
   configSelector?: (config: AppConfig) => AppConfig
+  /**
+   * Resolve the L2 config store for one request. Called with Hono's `c.env`,
+   * because Workers bindings (Durable Object namespaces) only exist per
+   * request — a static store can be supplied as `() => store`.
+   *
+   * Return null to disable L2 (L1 only). Default: the Cache API store, which
+   * is a no-op on runtimes without `caches.default` (Node, Bun, celld).
+   */
+  configStore?: (env: RuntimeBindings) => ConfigStore | null
   /** Hard cap on config size in bytes; load() rejects when exceeded. Default: no limit. */
   maxConfigSize?: number
   /** Timeout in ms for the config fetcher; next request retries. Default: no timeout. */

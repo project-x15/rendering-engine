@@ -2,7 +2,7 @@
 
 Dual-mode rendering engine for streaming apps.
 SSR for web browsers, CSR shell for 2015-era smart TVs (Tizen, WebOS, Roku).
-Built on Hono + Preact. Runs on Cloudflare Workers, Node.js, Bun, and Deno.
+Built on Hono + Preact. Runs on Cloudflare Workers, self-hosted Workers (celld), Node.js, and Bun. Deno support was removed because Deno is retiring.
 
 GitHub: https://github.com/project-x15/rendering-engine
 
@@ -11,11 +11,18 @@ GitHub: https://github.com/project-x15/rendering-engine
 src/
   index.ts    barrel exports
   app.ts      createApp() - Hono app factory, wires all routes
-  config.ts   createConfigLoader() - L1 in-memory + L2 Cache API, dedup, stale-while-revalidate
+  config.ts   createConfigLoader() - L1 in-memory + L2 ConfigStore, dedup, stale-while-revalidate
+  config-store.ts  createCacheApiStore() + createDurableObjectConfigStore()
+  config-store-redis.ts createRedisConfigStore() + createValkeyConfigStore()
+  durable-object.ts ConfigDurableObject (separate entry point ./durable-object)
   mode.ts     detectMode() - 4-signal TV/web detection, proper cookie parsing
   router.ts   matchRoute() - path matching with :params, no wildcards
   html.ts     ssrTemplate() + csrShell() - HTML templates, XSS escaping
   types.ts    Mode, Route, RequestContext, AppOptions, etc.
+
+packages/vite/
+  src/index.ts    x15() - Vite plugin: dev server, web/TV/SSR build presets, virtual assets
+  src/runtime.ts  createServerApp() - binds virtual asset paths and calls createApp
 
 test/
   app.test.ts          integration: SSR, CSR, /api/data, config, errors, concurrent props
@@ -25,6 +32,7 @@ test/
   html.test.ts         template output, XSS escaping
   defaults.test.ts     fallback branch coverage
   dst.test.ts          deterministic simulation testing (seeded PRNG)
+  dst-store.test.ts    DST for the ConfigStore seam (external store + faults)
   large-config.test.ts 3MB config stress tests
 
 ## Public API
@@ -36,7 +44,7 @@ createApp(options) -> Hono app
   options.configLoader async () => config object
   options.detectMode   (req) => 'ssr' | 'csr'
   options.getEnv       (c) => env object
-  options.serveStatic  (opts) => MiddlewareHandler (Node/Bun/Deno, omit on Workers)
+  options.serveStatic  (opts) => MiddlewareHandler (Node/Bun, omit on Workers)
   options.maxDataSize  number (hard cap on __DATA__ bytes)
   options.configTtl    number (app-level config freshness TTL in ms; stale-while-revalidate)
   options.dev          boolean (warn on __DATA__ >100KB; default false)
@@ -78,6 +86,18 @@ matchRoute(routes, pathname) -> { route, params } | null
 ssrTemplate(opts) -> HTML string
 csrShell(opts) -> HTML string
 
+Client (@project-x15/rendering-engine/client):
+attach(routes) -> void   // mounts #app; hydrates when #app[data-ssr], else boots from /api/data
+bootClientRouter(root, routes) -> void   // always boots from /api/data
+installClientRouter(root, routes) -> void   // attach to an already rendered view
+
+Vite plugin (packages/vite):
+x15(options?) -> PluginOption[]
+  options.server/web/tv default to ./src/server.tsx, ./src/client.tsx, ./src/tv.tsx
+  options.css.web/tv are imported for builds and linked in dev
+  build modes: --mode web | tv | ssr
+createServerApp(options) from @project-x15/vite/runtime -> HonoApp with asset paths injected
+
 ## How the engine handles a request
 
 1. Mode detection: detectMode(req) checks query param, cookie, client hint, User-Agent
@@ -94,11 +114,14 @@ csrShell(opts) -> HTML string
 ## Config caching
 
 L1: in-memory, instant, deduplicates concurrent calls via shared pending promise
-L2: Cache API (caches.default), survives isolate restarts on Workers
+L2: ConfigStore (get/put). Default = Cache API (caches.default); survives isolate restarts on Workers, always misses on celld
 configTtl: when set, serves stale + triggers background refresh from origin after TTL expires
 Circuit breaker: fail-fast during cooldown after fetch failure, retries after cooldown
 Failure: pending promise cleared, next call retries (no stale rejection cached)
 reset(): clears L1 only, L2 expires via TTL
+Durable Object store: createDurableObjectConfigStore({ namespace }), opt-in via AppOptions.configStore resolver
+Redis/Valkey store: createRedisConfigStore({ client, keyPrefix }); createValkeyConfigStore is the same store. Client is app-owned; package takes no Redis dependency
+L2 by runtime: Cache API = Cloudflare only (no-op on celld, Node, Bun); Durable Object = Cloudflare + celld; Redis/Valkey = Node, Bun, anywhere with a client
 
 ## Mode detection priority
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createApp } from '../../src/app.js'
 import { detectMode } from '../../src/mode.js'
 import { matchRoute } from '../../src/router.js'
-import type { AppConfig, RenderMode, Route, Mode, Logger, JsonValue } from '../../src/types.js'
+import type { AppConfig, RenderMode, Route, Mode, Logger, JsonValue, ConfigStore, RuntimeBindings } from '../../src/types.js'
 import { mulberry32, waitForBag, PromiseBag } from './clock.js'
 import { ROUTES, SAMPLE_PATHS } from './routes.js'
 import {
@@ -22,6 +22,11 @@ export interface BuildRunOptions {
   configTimeout?: number
   /** Logger to capture structured logs for reproducibility checks. */
   logger?: Logger
+  /**
+   * L2 config store. Omit for the default Cache API path, which is a no-op in
+   * the Node test environment — that is what every pre-store DST trace assumes.
+   */
+  configStore?: (env: RuntimeBindings) => ConfigStore | null
 }
 
 export function buildRun(renderMode?: RenderMode, opts?: BuildRunOptions) {
@@ -45,6 +50,7 @@ export function buildRun(renderMode?: RenderMode, opts?: BuildRunOptions) {
     title: 'DST',
     headContent: '<meta name="dst" content="1">',
     configLoader: fetcher,
+    configStore: opts?.configStore,
     getEnv,
     circuitBreakerCooldownMs: opts?.circuitBreakerCooldownMs ?? 0,
     configTtl: opts?.configTtl,

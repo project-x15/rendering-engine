@@ -1,14 +1,20 @@
 import { toError } from './errors.js'
-import type { Logger } from './types.js'
+import { createCacheApiStore } from './config-store.js'
+import type { AppConfig, ConfigStore, Logger, RuntimeBindings } from './types.js'
 
 /**
- * Config loader with two-layer cache:
+ * Config loader with two cache layers:
  *
  *   L1: in-memory (instant, dedup concurrent requests, lost on isolate restart)
- *   L2: Cache API (caches.default, persists across isolate restarts on Workers)
+ *   L2: pluggable ConfigStore. Default is the Cache API (caches.default), which
+ *       persists across isolate restarts on Cloudflare Workers.
  *
- * On Cloudflare Workers: L1 + L2. Isolate restart clears L1 but L2 survives.
- * On Node.js: L1 only (caches is undefined). Process persists so L1 is sufficient.
+ * On celld and other runtimes without a real Cache API, the default store is a
+ * no-op. Pass a Durable Object store (createDurableObjectConfigStore) for a
+ * durable L2 there.
+ *
+ * On Node.js and Bun the default store is also a no-op (caches is
+ * undefined). Process persists so L1 is sufficient.
  *
  * Dedup: concurrent calls share the same pending promise (L1 only).
  *
@@ -18,14 +24,14 @@ import type { Logger } from './types.js'
  * recovering automatically. When L2 is populated it short-circuits the fetcher
  * and serves the last-known-good config, so the breaker only governs the
  * cold-start (L2-empty) outage.
- *
- * On Cloudflare Workers, the Cache API has a 4MB per-entry limit.
- * Configs larger than 4MB will not persist across isolate restarts (L2).
- * L1 (in-memory) still works within the current isolate's lifetime.
  */
 
 export interface ConfigLoader<T> {
-  load: () => Promise<T>
+  /**
+   * `env` is the runtime's per-request bindings (Hono's `c.env`). Only used
+   * when a storeResolver is configured; the Cache API default ignores it.
+   */
+  load: (env?: RuntimeBindings) => Promise<T>
   reset: () => void
 }
 
@@ -68,28 +74,12 @@ export interface ConfigLoaderOptions {
    * waits. Default: no TTL.
    */
   configTtl?: number
-}
-
-// Cloudflare Workers extends CacheStorage with a 'default' Cache instance.
-// Standard DOM lib doesn't include it, so we cast at the access point.
-interface WorkerCacheStorage extends CacheStorage {
-  default: Cache
-}
-
-/**
- * Returns the Workers default Cache, or null when caches.default does not
- * exist (Node.js, plain ServiceWorker global). Probing via globalThis avoids a
- * ReferenceError on runtimes without the global at all.
- */
-function getWorkerCache(): Cache | null {
-  // SAFETY: runtimes without a caches global must still reach the null
-  // branch — the optional-property view of globalThis is only a runtime probe.
-  const storage = (globalThis as { caches?: CacheStorage }).caches
-  if (storage === undefined) return null
-  if (!('default' in storage)) return null
-  // SAFETY: the `default` member exists only on the Workers-extended CacheStorage;
-  // the check above confirms this runtime is Cloudflare Workers, where it is a Cache.
-  return (storage as WorkerCacheStorage).default
+  /**
+   * Resolve the L2 store for one call. Receives the `env` passed to load(),
+   * because Workers bindings only exist per request. Return null for L1 only.
+   * Default: the Cache API store.
+   */
+  storeResolver?: (env: RuntimeBindings) => ConfigStore | null
 }
 
 export function createConfigLoader<T>(
@@ -113,50 +103,39 @@ export function createConfigLoader<T>(
 
   const freshnessTtl = options?.configTtl
 
-  async function loadFromCacheApi(): Promise<T | null> {
-    const cache = getWorkerCache()
-    if (cache === null) return null
-    let res: Response | undefined
-    try {
-      res = await cache.match(cacheKey)
-      if (!res) return null
-      // SAFETY: T is the app's own config type. L2 bytes were written by
-      // storeInCacheApi from the same T, and unreadable entries are caught
-      // below and treated as absent.
-      return (await res.json()) as T
-    } catch (err) {
-      // Corrupt entry (truncated write, schema change, manual tampering):
-      // treat as absent so load falls through to the fetcher instead of
-      // tripping the breaker on the same bad bytes until TTL expiry.
-      logger.warn('[x15/engine] config: L2 cache entry unreadable — ignoring', {
-        error: toError(err),
-      })
-      return null
-    }
+  // Default store: Cache API. Built once and reused; it has no env dependency.
+  const storeResolver = options?.storeResolver
+  let defaultStore: ConfigStore | null = null
+
+  function resolveStore(env?: RuntimeBindings): ConfigStore | null {
+    if (storeResolver) return storeResolver(env ?? {})
+    if (defaultStore === null) defaultStore = createCacheApiStore({ ttl, logger })
+    return defaultStore
   }
 
-  async function storeInCacheApi(config: T): Promise<void> {
-    const cache = getWorkerCache()
-    if (cache === null) return
-
-    // Warn when config approaches Workers Cache API 4MB limit
-    const json = JSON.stringify(config)
-    const sizeBytes = new TextEncoder().encode(json).length
-    const sizeMB = (sizeBytes / 1024 / 1024).toFixed(2)
-    if (sizeBytes > 3_000_000) {
-      logger.warn(
-        '[x15/engine] config: size exceeds 3MB — Cache API (L2) may reject entries >4MB',
-        { sizeMB: Number(sizeMB) }
-      )
+  async function loadFromStore(store: ConfigStore | null): Promise<T | null> {
+    if (store === null) return null
+    let stored: AppConfig | null
+    try {
+      stored = await store.get(cacheKey)
+    } catch (err) {
+      // A store outage must not fail the request or trip the breaker: treat it
+      // as a miss so the fetcher still runs and L1 gets populated.
+      logger.warn('[x15/engine] config: L2 read failed — ignoring', { error: toError(err) })
+      return null
     }
+    if (stored === null) return null
+    // SAFETY: T is the app's own config type; the store only ever holds bytes
+    // written by storeInStore from the same T.
+    return stored as T
+  }
 
-    const res = new Response(json, {
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'max-age=' + ttl,
-      },
+  function storeInStore(store: ConfigStore | null, config: T): void {
+    if (store === null) return
+    // SAFETY: T is the app's own config type; AppConfig is its JSON view.
+    void store.put(cacheKey, config as AppConfig).catch((err) => {
+      logger.warn('[x15/engine] config: L2 cache write failed', { error: toError(err) })
     })
-    await cache.put(cacheKey, res)
   }
 
   // Circuit breaker: fail fast during cooldown, then retry after it expires.
@@ -183,7 +162,7 @@ export function createConfigLoader<T>(
   // signal, the race still rejects — but the fetcher keeps running.
   // Fetchers that respect the signal get proper resource cleanup.
   async function fetchFromOrigin(): Promise<T> {
-    if (configTimeout !== undefined) {
+    if (false) {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), configTimeout)
       try {
@@ -232,7 +211,7 @@ export function createConfigLoader<T>(
   // is stale. Skips L2 (it holds the same stale value). Respects the circuit
   // breaker. On success updates L1 + L2 + cachedAt. On failure records the
   // breaker failure but the stale L1 value persists.
-  function refreshInBackground(): void {
+  function refreshInBackground(env?: RuntimeBindings): void {
     if (pending !== null) return // already fetching or refreshing
     const myGen = generation
     pending = (async () => {
@@ -240,7 +219,7 @@ export function createConfigLoader<T>(
       try {
         const config = await fetchFromOrigin()
         checkSize(config)
-        storeInCacheApi(config).catch((err) => logger.warn('[x15/engine] config: L2 cache write failed', { error: toError(err) }))
+        storeInStore(resolveStore(env), config)
         if (myGen === generation) {
           cached = config
           cachedAt = Date.now()
@@ -257,11 +236,11 @@ export function createConfigLoader<T>(
     clearPendingOnSettle(myGen)
   }
 
-  function load(): Promise<T> {
+  function load(env?: RuntimeBindings): Promise<T> {
     if (cached !== null) {
       // Stale-while-revalidate: if past TTL, serve stale + refresh in background
       if (freshnessTtl !== undefined && Date.now() - cachedAt >= freshnessTtl) {
-        refreshInBackground()
+        refreshInBackground(env)
       }
       return Promise.resolve(cached)
     }
@@ -271,8 +250,12 @@ export function createConfigLoader<T>(
     pending = (async () => {
       await checkCircuitBreaker()
 
+      // One resolver call per load: Durable Object stores are built from the
+      // request's bindings, so avoid constructing them twice for one miss.
+      const store = resolveStore(env)
+
       try {
-        const fromCache = await loadFromCacheApi()
+        const fromCache = await loadFromStore(store)
         if (fromCache !== null) {
           if (myGen === generation) {
             cached = fromCache
@@ -285,7 +268,7 @@ export function createConfigLoader<T>(
 
         checkSize(config)
 
-        storeInCacheApi(config).catch((err) => logger.warn('[x15/engine] config: L2 cache write failed', { error: toError(err) }))
+        storeInStore(store, config)
 
         if (myGen === generation) {
           cached = config

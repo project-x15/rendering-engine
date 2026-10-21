@@ -1,0 +1,26 @@
+{
+  "name": "x15-vite-example",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @project-x15/vite build && vite",
+    "build": "pnpm --filter @project-x15/vite build && pnpm build:web && pnpm build:tv && pnpm build:ssr",
+    "build:web": "vite build --mode web",
+    "build:tv": "vite build --mode tv",
+    "build:ssr": "vite build --mode ssr",
+    "start": "node serve.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.0.8",
+    "@project-x15/rendering-engine": "workspace:*",
+    "hono": "^4.0.0",
+    "preact": "^10.0.0"
+  },
+  "devDependencies": {
+    "@project-x15/vite": "workspace:*",
+    "typescript": "^5.5.0",
+    "vite": "^8.3.4"
+  }
+}

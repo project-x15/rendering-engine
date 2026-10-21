@@ -1,4 +1,105 @@
 {
   "version": 1,
-  "failures": []
+  "failures": [
+    {
+      "seed": 1013,
+      "opCount": 200,
+      "generator": "genOps",
+      "minimalOps": [
+        {
+          "t": "failNext"
+        },
+        {
+          "t": "api",
+          "path": "/show/5428"
+        },
+        {
+          "t": "config"
+        },
+        {
+          "t": "reset"
+        },
+        {
+          "t": "page",
+          "path": "/show/2162",
+          "sig": {
+            "ua": "Mozilla/5.0 (Windows NT 10.0)",
+            "query": "",
+            "cookie": ""
+          }
+        }
+      ],
+      "reason": "SSR __DATA__ mismatch for path /browse (cfg {\"ok\":true,\"cfg\":{\"theme\":\"dark\",\"version\":1}})\n+ actual - expected\n\n  {\n    envKey: 'k7',\n    id: null,\n    mode: 'ssr',\n    route: 'browse',\n    season: null,\n+   theme: 'none',\n+   version: 0\n-   theme: 'dark',\n-   version: 1\n  }\n",
+      "recordedAt": "2026-10-19T16:43:49.018Z"
+    },
+    {
+      "seed": 2027,
+      "renderMode": "ssr",
+      "opCount": 100,
+      "generator": "genOps",
+      "minimalOps": [
+        {
+          "t": "failNext"
+        },
+        {
+          "t": "page",
+          "path": "/show/452",
+          "sig": {
+            "ua": "Mozilla/5.0 (Windows NT 10.0)",
+            "query": "",
+            "cookie": ""
+          }
+        },
+        {
+          "t": "page",
+          "path": "/watch/4497/season/6",
+          "sig": {
+            "ua": "Mozilla/5.0 (X11; Linux)",
+            "query": "",
+            "cookie": ""
+          }
+        },
+        {
+          "t": "reset"
+        },
+        {
+          "t": "page",
+          "path": "/show/5457",
+          "sig": {
+            "ua": "Roku/10.0",
+            "query": "?web=1",
+            "cookie": ""
+          }
+        }
+      ],
+      "reason": "SSR __DATA__ mismatch for path / (cfg {\"ok\":true,\"cfg\":{\"theme\":\"dark\",\"version\":2}})\n+ actual - expected\n\n  {\n    envKey: 'k1',\n    id: null,\n    mode: 'ssr',\n    route: 'home',\n    season: null,\n    theme: 'dark',\n+   version: 1\n-   version: 2\n  }\n",
+      "recordedAt": "2026-10-19T16:43:49.058Z"
+    },
+    {
+      "seed": 3049,
+      "renderMode": "csr",
+      "opCount": 100,
+      "generator": "genOps",
+      "minimalOps": [
+        {
+          "t": "failNext"
+        },
+        {
+          "t": "config"
+        },
+        {
+          "t": "api",
+          "path": "/watch/6631/season/3"
+        },
+        {
+          "t": "reset"
+        },
+        {
+          "t": "config"
+        }
+      ],
+      "reason": "Expected values to be strictly equal:\n\n500 !== 200\n",
+      "recordedAt": "2026-10-19T16:43:49.079Z"
+    }
+  ]
 }

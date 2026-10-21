@@ -1,0 +1,11 @@
+{
+  // Valid on both platforms. celld accepts wrangler.jsonc/wrangler.json only:
+  // a wrangler.toml is rejected, and any top-level `routes` key stops deploy.
+  "name": "x15-durable-config",
+  "main": "index.ts",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [{ "name": "X15_CONFIG", "class_name": "ConfigDurableObject" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ConfigDurableObject"] }]
+}

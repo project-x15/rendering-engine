@@ -9,5 +9,9 @@
     "declaration": true,
     "outDir": "dist"
   },
-  "include": ["src", "test"]
+  "include": [
+    "src",
+    "test",
+    "e2e"
+  ]
 }

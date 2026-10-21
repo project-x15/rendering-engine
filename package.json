@@ -9,6 +9,14 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./durable-object": {
+      "types": "./src/durable-object.ts",
+      "default": "./src/durable-object.ts"
+    },
+    "./client": {
+      "types": "./src/client-router.ts",
+      "default": "./src/client-router.ts"
     }
   },
   "scripts": {
@@ -20,7 +28,10 @@
     "test:e2e": "pnpm exec playwright test --config playwright.config.ts",
     "test:install-browser": "playwright install chromium",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint"
+    "lint": "oxlint",
+    "test:vite": "node --import tsx --test packages/vite/test/*.test.ts",
+    "test:example": "node --import tsx --test examples/vite/test/*.test.ts",
+    "typecheck:vite": "tsc --noEmit -p packages/vite"
   },
   "peerDependencies": {
     "@hono/node-server": "^2.0.0",

@@ -775,7 +775,7 @@ test('/api/data: getData returning full config object returns 500', async () => 
 // ── serveStatic: asset route registration ──────────────────────────────
 //
 // On Workers, serveStatic is omitted (wrangler handles assets). On Node,
-// Bun, and Deno, the consumer passes a serveStatic factory. The engine
+// and Bun, the consumer passes a serveStatic factory. The engine
 // registers /tv/assets/* and /web/assets/* when it's provided. Both paths
 // must be registered — not just one.
 

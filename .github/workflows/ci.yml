@@ -18,7 +18,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      - run: pnpm typecheck:vite
       - run: pnpm test
+      - run: pnpm test:vite
 
   e2e:
     runs-on: ubuntu-latest

@@ -1,0 +1,16 @@
+body.tv-mode {
+  margin: 0;
+  font-family: sans-serif;
+  background: #000;
+  color: #fff;
+}
+
+main {
+  max-width: 40rem;
+  margin: 3rem auto;
+  padding: 0 2rem;
+}
+
+a {
+  color: #7fc4ff;
+}

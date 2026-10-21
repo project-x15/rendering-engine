@@ -71,7 +71,7 @@ const app = createApp({
 })
 
 // Expose beforeRenderCount for tests via a custom header
-app.use('/__count', (c) => c.json({ beforeRenderCount }))
+app.get('/__count', (c) => c.json({ beforeRenderCount }))
 
 serve({ fetch: app.fetch, port: 3157 }, (s: any) => {
   console.log(`e2e server running on port ${s.port}`)

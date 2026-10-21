@@ -4,7 +4,9 @@
 
 Dual-mode rendering engine for streaming apps. Serves server-rendered HTML to web browsers and a client-side shell to 2015-era smart TVs.
 
-Runs as a Hono app. Uses Preact for components and `preact-render-to-string` for SSR. Works on Cloudflare Workers out of the box, and Node.js, Bun, and Deno with one extra line.
+Runs as a Hono app. Uses Preact for components and `preact-render-to-string` for SSR. Works on Cloudflare Workers out of the box, on self-hosted Workers via [celld](https://celld.dev), and on Node.js and Bun with one extra line.
+
+Deno support was removed: Deno is retiring. The engine still uses nothing runtime-specific beyond static assets and an optional Cache API.
 
 Not published to npm. Install from GitHub:
 
@@ -21,7 +23,7 @@ pnpm add github:project-x15/rendering-engine
 ```
 
 > **Toolchain requirement:** the package ships raw TypeScript (`main: ./src/index.ts`).
-> Your build tool must import `.ts` directly — Vite, esbuild, Bun, Deno, and tsx all do.
+> Your build tool must import `.ts` directly — Vite, esbuild, Bun, and tsx all do.
 > Plain Node and plain `tsc` will **not** work without a transpile step.
 
 For private repos, git auth (SSH key or HTTPS token) is required. For local development:
@@ -81,7 +83,29 @@ directory = "./dist"
 binding = "ASSETS"
 ```
 
-Workers also gets the L2 cache layer for free. The config loader stores fetched config in the Cache API, so it survives isolate restarts. Node.js, Bun, and Deno only get L1 (in-memory).
+Workers also gets the L2 cache layer for free. The config loader stores fetched config in the Cache API, so it survives isolate restarts. Node.js and Bun only get L1 (in-memory).
+
+### Self-hosted Workers (celld)
+
+The same Worker runs on [celld](https://celld.dev), a self-hosted Durable Objects runtime. Two things change:
+
+1. **The Cache API always misses.** celld has no shared edge cache: `put()` stores nothing and `match()` returns `undefined`. The default L2 store is therefore a no-op. Pass a Durable Object store for a config cache that actually persists (see [Durable Object config store](#durable-object-config-store)).
+2. **Configuration format.** `celld deploy` accepts `wrangler.jsonc` or `wrangler.json`, never `wrangler.toml`. A top-level `routes` key stops the deploy. `name` must be 1-63 lowercase letters, digits, or internal hyphens.
+
+```jsonc
+{
+  "name": "my-app",
+  "main": "index.ts",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [{ "name": "X15_CONFIG", "class_name": "ConfigDurableObject" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ConfigDurableObject"] }],
+  "assets": { "directory": "./dist" }
+}
+```
+
+`celld dev` runs one node locally at `http://127.0.0.1:9876` and reads `.dev.vars` beside the config. `celld deploy` ships it to your own object storage. See `examples/durable-config` for a complete app.
 
 ### Node.js
 
@@ -111,7 +135,26 @@ const app = createApp({
 serve(app)
 ```
 
-Install the peer dep: `npm install @hono/node-server` (or `bun add @hono/node-server`, `deno add npm:@hono/node-server`).
+Install the peer dep: `npm install @hono/node-server` (or `bun add @hono/node-server`).
+
+See `examples/node` for a runnable app with static assets, route params, and a cached config.
+
+Node has no Cache API, so the engine's L2 layer is a no-op and L1 lives only as long as the process. Point it at Redis or Valkey to keep config warm across restarts and across replicas:
+
+```ts
+import { createApp, createRedisConfigStore } from '@project-x15/rendering-engine'
+import Redis from 'ioredis'
+
+const redis = new Redis(process.env.REDIS_URL)
+
+const app = createApp({
+  // ...routes, title, serveStatic
+  configLoader: async (signal) => (await fetch(CONFIG_URL, { signal })).json(),
+  configStore: () => createRedisConfigStore({ client: redis, keyPrefix: 'showtv:' }),
+})
+```
+
+The app owns the client: connect, retry, and close it yourself. `node-redis` v4 fits the same interface.
 
 ### Bun
 
@@ -137,33 +180,49 @@ export default {
 
 Run with `bun run server.ts`.
 
-### Deno
+See `examples/bun` for the same app served by Bun. Only the entry point differs from Node.js.
 
-Deno has its own file API. Write a small `serveStatic` wrapper:
+Bun ships a Redis client, so durable config needs no install:
 
 ```ts
-import { h } from 'preact'
-import { createApp } from '@project-x15/rendering-engine'
-import type { MiddlewareHandler } from 'hono'
+import { RedisClient } from 'bun'
+import { createApp, createRedisConfigStore } from '@project-x15/rendering-engine'
 
-const serveStatic = (opts: { root: string }): MiddlewareHandler =>
-  async (c) => {
-    const path = new URL(c.req.url).pathname
-    const file = await Deno.readFile(`${opts.root}${path}`)
-    return new Response(file)
-  }
+const redis = new RedisClient(process.env.REDIS_URL ?? 'redis://localhost:6379')
 
 const app = createApp({
-  routes: [{ path: '/', component: () => h('div', null, 'Hello') }],
-  title: 'My App',
-  configLoader: async () => ({ theme: 'dark' }),
-  serveStatic,
+  // ...routes, title, serveStatic
+  configLoader: async (signal) => (await fetch(CONFIG_URL, { signal })).json(),
+  configStore: () => createRedisConfigStore({ client: redis, keyPrefix: 'showtv:' }),
 })
-
-Deno.serve(app.fetch)
 ```
 
-Run with `deno run --allow-net --allow-read server.ts`.
+`Bun.redis` works too when `REDIS_URL` is set. Valkey speaks the same protocol, so `createValkeyConfigStore` is available if you run that instead.
+
+---
+
+## Vite plugin
+
+`@project-x15/vite` adds a dev server, web/TV client entries, and production builds without changing the engine. It lives in `packages/vite`.
+
+```ts
+// vite.config.ts
+import { defineConfig } from 'vite'
+import { x15 } from '@project-x15/vite'
+
+export default defineConfig({
+  plugins: [
+    x15({
+      css: {
+        web: './src/web.css',
+        tv: './src/tv.css',
+      },
+    }),
+  ],
+})
+```
+
+Entries default to `./src/server.tsx`, `./src/client.tsx`, and `./src/tv.tsx`. The server entry uses `createServerApp` from `@project-x15/vite/runtime`, which injects the asset paths chosen by the plugin. Dev serves the Hono app through Vite. Builds run as `vite build --mode web`, `--mode tv`, and `--mode ssr`. TV output is one classic IIFE for old browsers. See `packages/vite/README.md` for the full contract.
 
 ---
 
@@ -199,9 +258,10 @@ Returns a Hono app. The app handles four kinds of requests.
 | `getEnv` | `() => ({})` | Resolve per-request env |
 | `configLoader` | none | Async config fetcher; receives an optional `AbortSignal` for timeout cancellation |
 | `configTtl` | undefined | App-level config freshness TTL in ms. When stale, serves cached + background refresh |
+| `configStore` | Cache API (no-op on Node, Bun, celld) | Resolver `(env) => ConfigStore \| null` for the L2 layer. Return `null` for L1 only. Use it for the Durable Object store or Redis/Valkey |
 | `maxDataSize` | 524288 (512KB) | Hard cap on `__DATA__` in bytes. Set to `Infinity` to disable |
 | `dev` | `false` | When true, warns on `__DATA__` over 100KB. Environment-agnostic (no `process.env` check) |
-| `serveStatic` | none | Static asset middleware factory (Node, Bun, Deno) |
+| `serveStatic` | none | Static asset middleware factory (Node, Bun) |
 | `securityHeaders` | `{ 'X-Content-Type-Options': 'nosniff' }` | Security headers on all responses. Set `false` to disable. Provide a record to merge with defaults |
 | `logger` | `console` | Structured logger. Interface: `info/warn/error(message, fields?)`. Fields: `requestId`, `route`, `path`, `durationMs`, `error` |
 
@@ -227,7 +287,7 @@ Returns a Hono app. The app handles four kinds of requests.
 
 ### `createConfigLoader(fetcher, options?)`
 
-Creates a config loader with two cache layers. L1 is an in-memory cache that deduplicates concurrent calls, and L2 is the Cache API, which survives isolate restarts on Cloudflare Workers. On Node.js, Bun, and Deno, only L1 is available.
+Creates a config loader with two cache layers. L1 is an in-memory cache that deduplicates concurrent calls, and L2 is the Cache API, which survives isolate restarts on Cloudflare Workers. On Node.js and Bun, only L1 is available.
 
 ```ts
 const loader = createConfigLoader(
@@ -238,7 +298,7 @@ const config = await loader.load()  // cached after first call
 loader.reset()                       // clear L1, force refetch
 ```
 
-Options: `cacheKey`, `ttl` (L2 max-age), `maxConfigSize`, `configTimeout`, `circuitBreakerCooldownMs`, `configTtl`, `logger`.
+Options: `cacheKey`, `ttl` (L2 max-age), `maxConfigSize`, `configTimeout`, `circuitBreakerCooldownMs`, `configTtl`, `storeResolver`, `logger`.
 
 ### `detectMode(req)`
 
@@ -247,6 +307,10 @@ Returns `'ssr'` or `'csr'`. Checks query params, cookies, client hints, and User
 ### `matchRoute(routes, pathname)`
 
 Matches a pathname against the route table. Supports exact paths, static paths, and `:param` segments, and returns `{ route, params }` or `null`. Trailing slashes are normalized, and malformed percent-encoding returns `null` instead of crashing.
+
+### Client router (`@project-x15/rendering-engine/client`)
+
+The client half of the CSR loop: `attach(routes)` is the whole entry. It mounts on `#app`, hydrating from `__DATA__` when the page was server-rendered (`#app[data-ssr]`) and otherwise booting the initial view from `/api/data/*` (CSR shell) — so SSR pages and the TV shell share one entry file. `bootClientRouter(root, routes)` (always fetch) and `installClientRouter(root, routes)` (attach to an already rendered view) stay available for custom mounts. Link clicks and the back button fetch page data and swap the Preact tree with no reload. Modified clicks, external origins, new tabs, downloads, query strings, and same-page hashes keep default browser behavior; unknown paths and failed fetches fall back to a full load so the server answers with its own 404. Ships through its own subpath so importing it never pulls the server (Hono) code into a client bundle.
 
 ### `ssrTemplate(opts)` / `csrShell(opts)`
 
@@ -262,6 +326,60 @@ Concurrent calls to `load()` share a single pending promise. The first call fetc
 
 The `reset()` method clears L1 only. L2 serves the last-known-good entry until it is externally evicted. The `ttl` option is a Cache API eviction hint, not app-level freshness. When `configTtl` is set, the loader serves stale cached config immediately and triggers a non-blocking background refresh from origin after the TTL expires — stale-while-revalidate. A fetch failure during the cooldown fails fast instead of hammering the origin; when L2 is populated it serves the last-known-good config through outages.
 
+### Durable Object config store
+
+The Cache API is per-colo and absent on celld. A Durable Object gives one authoritative copy of the config that survives isolate restarts and is identical on every node.
+
+```ts
+import { createApp, createDurableObjectConfigStore } from '@project-x15/rendering-engine'
+import { ConfigDurableObject } from '@project-x15/rendering-engine/durable-object'
+
+// Wrangler and celld both bind the class from the Worker entry.
+export { ConfigDurableObject }
+
+export default createApp({
+  routes: [...],
+  configLoader: async (signal) => (await fetch(CONFIG_URL, { signal })).json(),
+  configStore: (env) => createDurableObjectConfigStore({
+    namespace: env.X15_CONFIG as ConfigStoreNamespace,
+  }),
+})
+```
+
+The object stores one document per cache key, chunked internally (512Ki code units per chunk) so configs past the 2MB Durable Object value cap still persist. Apps re-export `ConfigDurableObject`; the engine never imports it, so Node and Bun builds stay clean.
+
+The object is a durable cache, not a fetch coordinator: each isolate still fetches on a cold L2, and L1 deduplicates within the isolate. `storeResolver` receives the request's bindings, so one app can vary its store per request.
+
+### Redis / Valkey
+
+`createRedisConfigStore` takes a connected client, so the package stays dependency-free — ioredis, node-redis v4, and Bun.redis all fit. `createValkeyConfigStore` is the same store: Valkey speaks the Redis protocol.
+
+```ts
+import { createConfigLoader, createRedisConfigStore } from '@project-x15/rendering-engine'
+
+const loader = createConfigLoader(fetchConfig, {
+  storeResolver: () => createRedisConfigStore({
+    client: redis,            // app-owned, already connected
+    keyPrefix: 'showtv:',     // default: 'x15:'
+  }),
+})
+```
+
+Keys are `keyPrefix` + the loader's `cacheKey`. The store sets no expiry: entries are overwritten on every fetch, and `configTtl` governs app-level freshness. Use the server's eviction policy if you need a hard ceiling. A corrupt value reads as a miss and is overwritten on the next fetch.
+
+### Custom stores
+
+`ConfigStore` is two methods. Anything durable works — KV, R2, a service binding, a second cache:
+
+```ts
+interface ConfigStore {
+  get: (key: string) => Promise<AppConfig | null>
+  put: (key: string, value: AppConfig) => Promise<void>
+}
+```
+
+A store read failure is treated as a miss (the fetcher still runs, the request still succeeds). A store write failure is logged and ignored.
+
 ---
 
 ## Testing
@@ -269,6 +387,8 @@ The `reset()` method clears L1 only. L2 serves the last-known-good entry until i
 The test suite uses Node's built-in test runner. Run it with `npm test`.
 
 The engine has a Deterministic Simulation Testing suite. It generates random sequences of page requests, API calls, config resets, and failure injections from a fixed seed. Every scenario runs twice, traces are deep-compared, and invariants are checked on every step against an independent reference model.
+
+`dst-store.test.ts` runs the same treatment over the config store seam: random sequences of config requests, restarts, and store read/write faults against a real external store, with the reference model tracking store contents and write counts alongside fetch counts.
 
 This catches bugs that unit tests miss: race conditions in the config dedup, state leaks across requests, and subtle interactions between mode detection and error handling.
 
@@ -278,4 +398,4 @@ This catches bugs that unit tests miss: race conditions in the config dedup, sta
 
 It doesn't build your client bundle, handle auth or sessions, or give you a CLI, dev server, or plugin system. It renders pages and serves data. That's it.
 
-The engine is ~920 lines across seven files. Every line earns its keep.
+The engine is ~1,660 lines across twelve files, plus a 108-line Durable Object store in its own entry point. Every line earns its keep.
